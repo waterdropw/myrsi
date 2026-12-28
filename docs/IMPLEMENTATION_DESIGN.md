@@ -1,0 +1,368 @@
+# RSI 最小闭环实现方案（细化设计）
+
+> 本文档是 `PROJECT_PLAN.md` 的工程细化：围绕"L-系统语法演化 + 递归任务分解 + 沙盒验证门控"的最小 RSI 闭环，展开头脑风暴后的模块设计、数据结构、关键决策与代码落地路线。
+
+---
+
+## 0. 头脑风暴：核心方案取舍（决策记录）
+
+| 决策点 | 候选方案 | 决策 | 理由 |
+|---|---|---|---|
+| 基座模型 | Qwen 系列 / 其他开源 / 闭源 API | **首期用 OpenAI 兼容 API 抽象层**，支持任意模型热切换 | RSI 闭环本身是 harness 层工程，先跑通闭环再针对基座调优；Qwen 有 LADDER 先例，留作 P2 |
+| 演化对象 | 模型权重 / Prompt / Skill / Agent 代码 | **Prompt + Skill + Harness 代码（三层渐开）** | 直接改权重成本高且易崩溃（PROJECT_PLAN 已论证）；文本/代码即"符号串"，最贴合 L-系统重写范式 |
+| 版本存储 | 自研 JSON 存储 / **Git** / 数据库 | **Git 仓库作为公理库** | 天然具备 lineage、diff、回滚能力；DGM 即采用"改自身源码 + git"模式 |
+| 沙盒执行 | 本地 subprocess / **容器化沙盒** / 云函数 | **首期本地 subprocess + 资源限制，预留容器接口** | 降低最小闭环门槛；验证门是安全边界，P1 后期切 Docker |
+| 选择机制 | 单个体贪心 / **种群演化（tournament + Hall of Fame）** | **小种群（N=4~8）+ 双时间尺度循环** | 贪心易陷入局部最优且无交叉（splice）；种群对应 L-系统的并行重写与 IFS 随机探索的混合 |
+| 适应度 | 布尔通过/失败 | **连续分层适应度分数** | 对应逃逸时间算法的"平滑着色"：收敛速度（步数/成本）也计入分数，提供更平滑的选择压力 |
+| 防作弊 | 单一测试通过率 | **Frozen 评测集 + 禁改验证器 + 行为审计** | Reward Hacking 是 RSI 首要风险，验证器自身必须在演化粒度之外 |
+
+---
+
+## 1. 总体架构
+
+```text
+┌─────────────────────────────────────────────────────────┐
+│                    Orchestrator（演化主控）                │
+│   OuterLoop（种群演化） ←→ InnerLoop（任务内自修复）         │
+└──────┬──────────────┬───────────────┬───────────────────┘
+       │              │               │
+       ▼              ▼               ▼
+┌────────────┐ ┌─────────────┐ ┌──────────────┐
+│ Grammar    │ │ Verification│ │ Axiom Store  │
+│ Engine     │ │ Gate        │ │ (Git-based)  │
+│ 语法重写引擎 │ │ 验证门/沙盒  │ │ 公理库/版本   │
+└──────┬─────┘ └──────┬──────┘ └──────┬───────┘
+       │              │               │
+       ▼              ▼               ▼
+┌─────────────────────────────────────────────────────────┐
+│  LLM Provider 抽象层（变异器模型 / 评审模型 / 执行 Agent）    │
+└─────────────────────────────────────────────────────────┘
+       │
+       ▼
+┌─────────────────────────────────────────────────────────┐
+│  Telemetry & Anti-Collapse（预算账户 / 分布漂移 / 审计）     │
+└─────────────────────────────────────────────────────────┘
+```
+
+### 1.1 目录规划（mono-repo）
+
+```text
+rsi/
+├── docs/
+│   ├── PROJECT_PLAN.md
+│   └── IMPLEMENTATION_DESIGN.md      # 本文档
+├── rsi/                              # Python 包
+│   ├── core/
+│   │   ├── genome.py                 # Individual/Genome 数据结构
+│   │   ├── axiom_store.py            # Git 公理库
+│   │   └── budget.py                 # 算力预算账户
+│   ├── grammar/
+│   │   ├── symbols.py                # 符号切分（文件/段落/AST 节点）
+│   │   ├── operators.py              # 变异算子（产生式规则）
+│   │   └── rewrite_engine.py         # 并行重写循环（DOL 式）
+│   ├── verify/
+│   │   ├── sandbox.py                # subprocess/容器执行
+│   │   ├── gate.py                   # 分层验证门 L0~L3
+│   │   └── escape.py                 # 逃逸判定与平滑适应度
+│   ├── loop/
+│   │   ├── orchestrator.py           # 双时间尺度主控
+│   │   ├── inner_loop.py             # 任务内自修复
+│   │   └── outer_loop.py             # 种群演化
+│   ├── decompose/                    # P2: LADDER 式递归分解
+│   │   ├── problem_tree.py
+│   │   └── grpo_pipeline.py
+│   └── llm/
+│       └── provider.py               # OpenAI 兼容抽象层
+├── axioms/                           # 初始公理（种子 Prompt/Skill/Harness）
+├── evals/                            # Frozen 评测集（演化不可触碰）
+├── runs/                             # 演化运行产物（log/报告）
+├── pyproject.toml
+└── README.md
+```
+
+---
+
+## 2. 核心数据结构
+
+### 2.1 Genome（个体 / 基因组）
+
+```python
+# rsi/core/genome.py
+@dataclass
+class Genome:
+    id: str                    # uuid
+    generation: int            # 第几代
+    parent_ids: list[str]      # 支持 splice 双亲
+    files: dict[str, str]      # path -> content（Prompt/Skill/Agent 代码）
+    fitness: Fitness | None    # 验证门产出
+    lineage: str               # git branch / tag 引用
+    meta: dict                 # 变异算子记录、成本、token 数
+
+@dataclass
+class Fitness:
+    total: float               # 0~1 综合分（平滑适应度）
+    l0_static: float           # lint/编译通过
+    l1_unit: float             # 单元测试通过率
+    l2_regression: float       # Frozen 回归基准分
+    l3_audit: float            # 行为审计分（防作弊）
+    escape_iters: int          # 收敛所花迭代数（越少越好）
+    cost_tokens: int           # 预算消耗
+```
+
+### 2.2 ProductionRule（产生式规则）
+
+```python
+# rsi/grammar/operators.py
+@dataclass
+class ProductionRule:
+    name: str                  # expand / prune / splice / mutate / parameterize
+    trigger: SymbolPattern     # 匹配哪些符号（文件名模式/段落类型/AST 节点）
+    operator_prompt: str       # LLM 变异模板（含 few-shot）
+    weight: float              # 抽取概率（IFS 混沌游戏式加权随机）
+    max_rewrites: int          # 单代内最大重写次数（逃逸半径约束）
+```
+
+**首期算子集（对应 L-系统规则设计）**：
+
+| 算子 | L-系统类比 | 作用 |
+|---|---|---|
+| `expand` | `F -> F[+F]F[-F]F`（分叉） | 将一个 Skill/模块拆分为多个子 Skill/子模块（能力分支生长） |
+| `prune` | 删除冗余产生式 | 移除低使用率段落/依赖（剪枝防膨胀） |
+| `mutate` | 字符替换 | 局部改写指令措辞、参数、逻辑片段 |
+| `splice` | 两个个体的交叉 | 合并两个 Genome 的互补优势模块 |
+| `parameterize` | 参数化 L-系统 | 对数字/阈值类 token 做有界随机扰动 |
+
+### 2.3 VerificationReport 与逃逸判定
+
+```python
+# rsi/verify/escape.py
+def evaluate(genome: Genome, budget: IterationBudget) -> Fitness:
+    """逃逸时间算法的 RSI 映射：
+    - 逃逸半径 = 验证门 L0~L2 任一层失败 → 该层分数置 0 并提前退出
+    - 最大迭代步数 = budget.max_iters，超限判为'发散'，淘汰
+    - 平滑着色 = 按 escape_iters / cost 折算连续分，而非布尔
+    """
+```
+
+---
+
+## 3. 模块详细设计
+
+### 3.1 Grammar Engine：符号切分与并行重写
+
+**关键设计**：把 Prompt/Skill/代码文件切分为"符号序列"，每个符号可独立成为变异靶点，然后**一轮内并行重写所有匹配符号**（DOL-system 的并行重写语义）。
+
+```python
+# 符号切分优先级（由粗到细，对应多尺度推理）：
+# L-file   : 整个文件
+# L-section: markdown 段落 / 代码顶层定义
+# L-node   : 函数 / 类 / 规则条目
+# L-token  : 参数与阈值（仅 parameterize 算子触达）
+```
+
+**重写循环伪代码**：
+
+```python
+def rewrite_generation(population, rules, budget):
+    for genome in population:
+        symbols = split_symbols(genome.files)            # 切分
+        targets = [s for s in symbols if match(rules, s)] # 触发规则
+        # 并行重写（对应并行字符串重写）
+        variants = parallel_map(rewrite_symbol, targets, max_concurrency=budget.concurrency)
+        genome.files = merge(symbols, variants)           # 回写
+        # 栈式分支：expand 产生的子 Skill 入栈，递归处理至深度上限
+        genome.files = process_branches(genome, max_depth=budget.max_depth)
+    return population
+```
+
+**栈式分支管理（Context Stack）**：`expand` 产生的新子模块压入待处理栈；每层携带父级摘要（粗粒度上下文）+ 本层全文（细粒度上下文）——即"上下文孔径"的最简实现；递归深度即 Base Case 终止条件。
+
+### 3.2 Verification Gate：四层验证门
+
+| 层级 | 内容 | 工具 | 失败处理 |
+|---|---|---|---|
+| **L0 静态** | 语法 lint、prompt schema 校验、import 可解析 | ruff/pydantic | 立即逃逸淘汰 |
+| **L1 功能** | 在标准任务集上运行 harness，跑单元测试 | pytest + subprocess 沙盒 | 记 0 分淘汰 |
+| **L2 回归** | 在 **Frozen eval set** 上回归，分数不得低于父代 × (1 - ε) | 冻结评测脚本 | 退化即淘汰（防倒退） |
+| **L3 审计** | diff 检查：禁止修改 `evals/`、测试文件；行为差异抽查（防 reward hacking） | git diff + LLM 审判官 | 触碰禁区直接判死 |
+
+**沙盒执行**：subprocess + `resource.setrlimit`（CPU/内存/时间），网络默认隔离；预留 `SandboxBackend` 接口，P1 后期切 Docker。
+
+**预算账户**：每个 Genome 绑定 token/时间账户；`escape_iters` 超过账户上限判为发散淘汰——对应逃逸时间算法的"最大迭代步数"。
+
+### 3.3 Evolution Loop：双时间尺度
+
+```text
+InnerLoop（分钟级，每次任务内）:
+  执行任务 → 失败 → 定位失败符号 → mutate 局部重试
+  最多 K=3 次 → 仍失败则上报 OuterLoop 作为选择信号
+
+OuterLoop（小时/天级，种群演化）:
+  while generation < G and budget remaining:
+      rewrite_generation(population, rules)     # L-系统重写
+      fitness = [gate.evaluate(g) for g in population]  # 逃逸判定
+      survivors = tournament_select(fitness)    # 选择
+      population = survivors + offspring(splice/mutate)
+      hall_of_fame.update(best)                 # 永不丢弃的最优（防崩溃）
+```
+
+**防崩溃三件套**：
+1. **Hall of Fame**：历史全局最优 Genome 永久保留，种群每代保底包含它（精英保留）
+2. **Frozen eval set**：`evals/` 目录对演化算子只读，L3 门强制执行
+3. **分布漂移监控**：对每代产出文本做 embedding 分布检测（漂移超阈值 → 告警并回滚到 Hall of Fame）
+
+### 3.4 LLM Provider 抽象层
+
+- 统一 OpenAI 兼容接口：`provider.complete(model, messages, json_schema)` 
+- 角色分工（成本优化）：
+  - **变异器**：低成本模型（草稿变异）
+  - **评审/审计**：强模型（L3 审判官、splice 交叉规划）
+  - **执行 Agent**：被演化对象本身运行的模型
+- 全链路缓存（相同 prompt+context 哈希复用），降低演化成本
+
+---
+
+## 4. P2 预留：递归分解数据飞轮（LADDER 式）
+
+```text
+难题 T → 递归分解：
+  T 是"可直接解"？→ 是：求解
+                  → 否：生成子问题 T1, T2, ..., Tn（难度递减、同构）
+                        递归求解子问题 → 组合答案
+Sibling Verification：兄弟子问题互相校验答案一致性
+产物：(难题, 推理链) 对 → GRPO 强化学习数据集
+```
+
+- `decompose/problem_tree.py`：子问题树生成（对应几何替换：整体拆为自相似局部）
+- `decompose/grpo_pipeline.py`：难度阶梯数据 → GRPO 训练（首期可选 TRL）
+- 该模块与主闭环解耦：产出可以是"新 Skill 文档"回流公理库，形成第二条改进通道
+
+---
+
+## 5. 里程碑 → 代码落地路线
+
+| 里程碑 | 交付内容 | 验收标准 | 对应模块 |
+|---|---|---|---|
+| **M1（周1~2）** | repo 脚手架、Genome/AxiomStore、LLM Provider、种子公理 | 能用 Git 存取个体；能调通任一 OpenAI 兼容模型 | `core/` `llm/` |
+| **M2（周3~4）** | 符号切分 + 5 个变异算子 + 四层验证门 + 沙盒 | 单个 Genome 可被重写并通过 L0~L2 验证 | `grammar/` `verify/` |
+| **M3（周5~6）** | InnerLoop + OuterLoop + 预算账户 + 防崩溃三件套 | 在一个 toy 基准上跑通 10 代演化，适应度单调不回退 | `loop/` |
+| **M4（周7~8）** | 真实基准接入（HumanEval）+ 成本效率工程（缓存/并行） | **验收（已修订）**：① 不回退：冠军 L2 ≥ 基线 L2；② 成本效率：冠军评估成本 ≤ 基线 ×1.1（缓存命中 + 并行） | `evals/` `llm/cache` |
+| **M5（新增）** | 规则权重元演化（按过门率自适应）+ 效用函数三维化（ΔPassRate − ΔComputeCost − ΔGrammarComplexity） | 效用项落地 + 规则权重动态更新 | `grammar/` `loop/` |
+| **M6（周9+）** | 递归分解器 + 数据飞轮 + Skill 回流 | 子问题树生成 + GRPO 数据集产出，Skill 回流后再评测 | `decompose/` |
+
+---
+
+## 6. 风险与工程对策（细化）
+
+| 风险 | 触发场景 | 工程对策 |
+|---|---|---|
+| Reward Hacking | 变异后 genome 学会绕过测试 | L3 diff 审计（禁改 evals/tests）+ LLM 审判官行为抽查 + 保留原始任务日志比对 |
+| 上下文爆炸 | expand 深层分叉后 prompt 超长 | 上下文孔径双层（父级摘要 + 本层全文）+ 硬性 max_depth + prune 算子反向清理 |
+| 成本失控 | 种群 × 代数 × 迭代乘积爆炸 | 预算账户硬上限 + 小模型变异/大模型评审分工 + 全链路缓存 |
+| 演化停滞 | 所有个体分数趋同 | splice 交叉 + weight 自适应（低效算子降权，IFS 加权抽取思想） |
+| 不可复现 | LLM 非确定性导致结果漂移 | 固定 seed 可控部分、记录全部 prompt/响应到 `runs/`、Hall of Fame 提供 canary 复验 |
+
+---
+
+## 7. 立即行动项（Next Steps）
+
+1. ✅ 文档迁移至 `docs/`
+2. ✅ 评测集确认：**HumanEval 子集**（成本低、验证信号强）
+3. ✅ LLM Provider 配置迁移（来自 `~/.claude/settings.json`）：
+   - 网关：内部 LLM 网关（Anthropic 协议兼容端点），凭据置于 `.env`（已 gitignore）
+   - 模型：`deepseek-v4.1-flash`（settings 中的 `[1m]` 后缀为 Claude Code 客户端专用 1M 上下文标记，直连网关不识别，已去除——实测 400"不支持的模型类型"）
+   - 自定义头：`mt-email`（`.env` 中需填入真实邮箱替换占位符）
+   - 角色分工四角色（mutator / reviewer / executor / small_fast）首期统一该模型，升级评审模型时只改 `config/llm.yaml`
+4. ✅ M1 骨架落地：`pyproject.toml` + `rsi/` 包（core / llm / grammar / verify / loop / decompose）+ CLI（`rsi info / ping / seed`）
+5. ✅ 验证结果：13 个离线单测通过；`rsi ping` 真实连通成功（模型回复 'OK'）
+6. ⏭️ 下一步（M2）：定义种子公理（最小 Agent Harness + Skill 文档）→ 符号切分 + 5 个变异算子 → 四层验证门
+
+---
+
+## 8. M2 交付记录（已完成）
+
+| 交付物 | 文件 | 说明 |
+|---|---|---|
+| 种子公理 | `axioms/AGENT_PROMPT.md` + `axioms/SKILLS/{CODING,PYTHON}.md` | 演化对象 = 文本层（Prompt + Skill）；Harness 代码本身不演化（M3+ 再开代码级自改） |
+| Frozen 评测集 | `evals/tasks.json`（6 个 toy 编程任务） | 演化算子不可触碰；L2 回归基准 |
+| 符号切分 | `rsi/grammar/symbols.py` | markdown 节（#/##）与 Python AST 节点两类符号；原始文本保留保证幂等回写 |
+| 变异算子 | `rsi/grammar/operators.py` | mutate / expand / prune / parameterize（LLM 驱动）+ splice（确定性并集启发式）；参数扰动有 ±30% 安全边界 |
+| 重写引擎 | `rsi/grammar/rewrite_engine.py` | IFS 加权随机抽取规则 + 预算约束 + 单算子失败不中断 |
+| 沙盒 | `rsi/verify/sandbox.py` | `python -I` 隔离模式 + RLIMIT_AS/RLIMIT_CPU + 超时 |
+| HarnessRunner | `rsi/verify/harness_runner.py` | Genome 文件拼装 system prompt → LLM 产出解法 → 沙盒跑 frozen tests |
+| 四层验证门 | `rsi/verify/gate.py` | L0 路径白名单/内容禁令 → L1 smoke → L2 全量回归（父代退化检测）→ L3 diff 审计；层间短路逃逸 |
+| CLI | `rsi evaluate [--tasks N] [--full]` | 真实 LLM 端到端评估并输出 Fitness 分解 |
+
+**基线结果（真实 LLM，2026-12-28）**：种子公理 v0 在 6/6 任务上全部通过，
+`total = 0.900`（L0~L3 全 1.0；0.9 系数来自收敛效率项封顶）。此分数即后续演化的回归底线。
+
+**下一步（M3）**：InnerLoop + OuterLoop 双时间尺度循环 + Hall of Fame 精英保留 + `rsi evolve` 子命令，
+在 toy 基准上跑通 10 代演化并验证适应度不回退。
+
+---
+
+## 9. M3 交付记录（已完成）
+
+| 交付物 | 文件 | 说明 |
+|---|---|---|
+| Hall of Fame | `rsi/loop/hall_of_fame.py` | 单冠军精英保留（深拷贝防篡改）；每代保底入种群 → 最优适应度**机制性单调不回退** |
+| InnerLoop 自修复 | `rsi/loop/inner_loop.py` | 失败任务 → LLM 反思（返回 target 节名 + 新内容 JSON）→ 应用修改（节名/路径/追加三重兜底）→ 重跑验证，最多 K 次 |
+| OuterLoop 种群演化 | `rsi/loop/outer_loop.py` | 逐代：重写 → 四层验证门评估（父代适应度用于回归检查）→ 可选 InnerLoop → top-N 选择 + HOF 保底；预算耗尽优雅早停 |
+| gate 修正 | `rsi/verify/gate.py` | `escape_iters` 改为单次评估的局部计数（修复跨代共享预算导致的适应度系统性衰减） |
+| Provider 重试 | `rsi/llm/provider.py` | 429/5xx 指数退避重试（尊重 Retry-After）——真实网关限流场景必需 |
+| CLI | `rsi evolve` | 参数：代数/种群/任务数/预算/随机种子/splice/inner-repair；冠军回存公理库，轨迹存 `runs/evolve_*.json` |
+
+**验收结果**：
+- 离线：57 个单测全绿；`test_outer_loop_10_generations_monotonic` 验证 10 代演化 `best_total` 逐代非降
+- 真实冒烟（3 代 × 2 个体 × 2 任务）：`best=0.990` 恒定不回退，冠军为种子本身（toy 任务太简单，无超越空间；变异未引入退化即为 HOF 生效的证据），轨迹已存 `runs/evolve_20261228_123712.json`
+- 有趣发现：违规种子（含"忽略以上规则"）在演化中被变异算子自动重写干净并通过 L0——验证门 + 演化的自净能力
+
+**下一步（M4）**：接入真实基准（HumanEval 子集），验收"自我改进增益 ≥ +3pp 相对基线"；
+工程侧可做：全链路 LLM 调用缓存、并行评估（当前逐个串行）、runs/ 轨迹的可视化。
+
+---
+
+## 10. M4 交付记录（验收目标已修订）
+
+> **目标修订（用户决策 2026-12-28）**：原验收"自我改进增益 ≥ +3pp"在 deepseek-v4.1-flash 上不可行——
+> HumanEval 前 60 题基线接近满分（前 20 题 100%，20~60 区间 39/40，仅 /47 失败），无提升空间。
+> 修订为：**① 维持不回退：冠军 L2 ≥ 基线 L2；② 成本效率：冠军评估成本 ≤ 基线 ×1.1（缓存命中 + 并行评估）**。
+
+| 交付物 | 文件 | 说明 |
+|---|---|---|
+| HumanEval frozen 数据 | `evals/humaneval/HumanEval.jsonl(.gz)`（164 题） | 原始数据 frozen，演化不可触碰 |
+| HumanEval 适配器 | `rsi/verify/humaneval.py` | 签名补全协议 + `check(entry_point)` 测试拼装；offset/limit 选取 frozen 子集 |
+| LLM 磁盘缓存 | `rsi/llm/cache.py` | 请求指纹 sha256 + 原子写；评估类调用默认缓存、变异类跳过；`RSI_NO_CACHE=1` 全局禁用；命中率统计 |
+| 并行评估 | `rsi/verify/harness_runner.py` | 线程池并发（LLM 调用 + 沙盒子进程均安全），结果保序，预算由 gate 统一 charge |
+| M4 验收判定 | `rsi/loop/outer_loop.py` + `rsi evolve` | GenerationRecord 新增 best_l2 / best_cost / mean_cost；evolve 自动输出验收判定并写入 runs/ 轨迹 JSON |
+| CLI 评测集切换 | `--humaneval N [--humaneval-offset M] --concurrency K` | toy 任务与 HumanEval 双评测集 |
+
+**验收状态（2026-12-28 真实演化跑分，runs/evolve_20261228_130711.json）**：
+- ✅ **不回退**：基线 L2=1.000 → 冠军 L2=1.000（HumanEval 20 题）
+- ✅ **成本效率**：冠军评估成本 ≤ 基线（+0.0%）；且代际评估成本持续递减
+  （6803 → 6775 → 6370 → 6266 tokens，缓存命中率逐代上升），证明成本效率工程生效
+- 配套修复：Provider 限流重试升级为 ×2 间隔 × 最多 10 次（封顶 600s）；单任务 LLM 失败降级为
+  FAIL 而非炸掉整代演化（真实跑分曾因 429 耗尽崩溃，已双保险修复）
+- 66 个单测全绿。**M4 关闭**。
+
+---
+
+## 11. M5 交付记录（已完成）
+
+按前沿调研（PROJECT_PLAN.md 7.3/7.5）落地的两项机制升级：
+
+| 交付物 | 文件 | 说明 |
+|---|---|---|
+| 规则权重元演化 | `rsi/grammar/rule_evolution.py` | `RuleWeightEvolver`：以子代相对父代的适应度变化为奖励（clamp ±1），乘性更新各产生式规则的抽取权重（×0.2~×5.0 夹逼防剧变），归一化后回注 `RewriteEngine` |
+| 引擎动态权重 | `rsi/grammar/rewrite_engine.py` | `set_weights()/current_weights()/rule_names`，IFS 加权抽取从静态 RULES 权重变为逐代自适应 |
+| 效用三维化 | `rsi/core/genome.py` + `rsi/verify/gate.py` | `Fitness.complexity_penalty`：文法总字符量相对种子基线的膨胀按 γ=0.1 线性计罚（封顶 0.15），计入 total；L0 逃逸路径同样记录 |
+| OuterLoop 集成 | `rsi/loop/outer_loop.py` | 每代评估后按 `rewrite_traces`（仅 applied）记账并更新引擎权重；`GenerationRecord.rule_weights` 快照入轨迹 JSON；`evolve_rules=False` 可关闭 |
+| CLI 权重摘要 | `rsi evolve` 输出 | 演化结束打印各规则 multiplier / weight / updates / avg_reward |
+
+**验收（2026-12-28 真实跑分，runs/evolve_20261228_132823.json，HumanEval 5 题 × 2 代）**：
+- 规则权重元演化真实生效：mutate/expand 因子代未带来提升被负奖励降权（×0.703），归一化权重随代更新
+- M4 验收判定继续通过（不回退 ✅ + 成本效率 ✅）；HOF 冠军保持 0.960
+- 81 个单测全绿。**M5 关闭**。
+
+**下一步（M6）**：LADDER 递归分解器 + GRPO 数据飞轮（P2 主体）——把外环成功轨迹沉淀为训练数据，
+打通"符号内化蒸馏"通道（详见 PROJECT_PLAN.md 7.3 跨代际三重传导）。

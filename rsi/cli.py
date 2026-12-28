@@ -1,0 +1,264 @@
+"""RSI 命令行入口。
+
+子命令：
+- info: 打印迁移后的 LLM 配置摘要（不泄露凭据）
+- ping: 真实连通性冒烟（调用一次 small_fast 角色）
+- seed: 将 axioms/ 目录打包为初始公理 Genome 存入公理库
+- evaluate: 对公理库中的 Genome 跑四层验证门（真实 LLM，耗时与 token 消耗）
+- evolve: 种群演化（OuterLoop + 可选 InnerLoop 自修复），产物存 runs/
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import sys
+import time
+from pathlib import Path
+
+from rsi.core.axiom_store import AxiomStore
+from rsi.core.budget import IterationBudget
+from rsi.core.genome import Genome
+from rsi.grammar.rewrite_engine import RewriteEngine
+from rsi.llm.provider import LLMProvider, load_config
+from rsi.loop.hall_of_fame import HallOfFame
+from rsi.loop.inner_loop import SelfRepairLoop
+from rsi.loop.outer_loop import OuterLoop
+from rsi.verify.gate import VerificationGate
+from rsi.verify.harness_runner import HarnessRunner
+from rsi.verify.humaneval import load_humaneval_tasks
+from rsi.verify.tasks import load_tasks
+
+
+def _load_eval_tasks(args: argparse.Namespace):
+    """按 --humaneval 参数选择评测集：HumanEval 子集或内置 toy 任务。"""
+    if args.humaneval:
+        return load_humaneval_tasks(limit=args.humaneval, offset=args.humaneval_offset)
+    return load_tasks(limit=None if args.full else args.tasks)
+
+SEED_AXIOMS_DIR = Path("axioms")
+
+
+def cmd_info(_args: argparse.Namespace) -> int:
+    cfg = load_config()
+    print("== RSI LLM 配置摘要 ==")
+    print(f"protocol        : {cfg.protocol}")
+    print(f"base_url        : {cfg.base_url}")
+    print(f"auth_token      : {cfg.auth_token[:4]}****（已脱敏）")
+    print(f"extra_headers   : {list(cfg.extra_headers)}")
+    print(f"max_output      : {cfg.max_output_tokens}")
+    print("角色模型:")
+    for role, model in sorted(cfg.role_models.items()):
+        print(f"  {role:<10}: {model}")
+    return 0
+
+
+def cmd_ping(_args: argparse.Namespace) -> int:
+    provider = LLMProvider(load_config())
+    reply = provider.complete("small_fast", "回复两个字符：OK")
+    print(f"连通性 OK，模型回复: {reply.strip()[:50]!r}")
+    return 0
+
+
+def cmd_seed(_args: argparse.Namespace) -> int:
+    if not SEED_AXIOMS_DIR.exists() or not any(SEED_AXIOMS_DIR.iterdir()):
+        print(f"错误: {SEED_AXIOMS_DIR}/ 不存在或为空，请先准备种子公理", file=sys.stderr)
+        return 1
+    files = {
+        p.relative_to(SEED_AXIOMS_DIR).as_posix(): p.read_text(encoding="utf-8")
+        for p in SEED_AXIOMS_DIR.rglob("*")
+        if p.is_file() and not any(part.startswith(".") for part in p.relative_to(SEED_AXIOMS_DIR).parts)
+    }
+    genome = Genome(files=files, meta={"source": "seed"})
+    store = AxiomStore(Path("axioms/.rsi-store"))
+    lineage = store.save(genome, message="seed axiom")
+    print(f"种子公理已入库: genome={genome.id} commit={lineage[:8]} files={len(files)}")
+    return 0
+
+
+def cmd_evaluate(args: argparse.Namespace) -> int:
+    store = AxiomStore(Path("axioms/.rsi-store"))
+    cfg = load_config()
+    provider = LLMProvider(cfg)
+    runner = HarnessRunner(provider)
+    gate = VerificationGate(runner)
+
+    genome_ids = store.list_ids()
+    if not genome_ids:
+        print("错误: 公理库为空，请先执行 rsi seed", file=sys.stderr)
+        return 1
+    genome = store.load(args.genome or genome_ids[-1])
+    tasks = _load_eval_tasks(args)
+    print(f"评估 genome={genome.id} gen={genome.generation} tasks={len(tasks)}（真实 LLM 调用）")
+
+    fitness = gate.evaluate(
+        genome,
+        tasks=tasks,
+        budget=IterationBudget(max_iters=len(tasks) + 4, timeout_seconds=600),
+        concurrency=args.concurrency,
+    )
+    print(
+        "\n== Fitness ==\n"
+        f"  total         : {fitness.total:.3f}\n"
+        f"  l0_static     : {fitness.l0_static:.2f}\n"
+        f"  l1_unit(smoke): {fitness.l1_unit:.2f}\n"
+        f"  l2_regression : {fitness.l2_regression:.2f}\n"
+        f"  l3_audit      : {fitness.l3_audit:.2f}\n"
+        f"  cost_tokens   : {fitness.cost_tokens}"
+    )
+    gate_report = genome.meta.get("gate_report", {})
+    for detail in gate_report.get("task_details", []):
+        status = "PASS" if detail["passed"] else "FAIL"
+        print(f"  [{status}] {detail['id']}" + (f"  {detail['stderr']}" if detail.get("stderr") else ""))
+    if gate_report.get("l0_violations") or gate_report.get("l3_violations"):
+        print("违规:", json.dumps(gate_report, ensure_ascii=False)[:500])
+    return 0
+
+
+def cmd_evolve(args: argparse.Namespace) -> int:
+    store = AxiomStore(Path("axioms/.rsi-store"))
+    cfg = load_config()
+    provider = LLMProvider(cfg)
+    runner = HarnessRunner(provider)
+    gate = VerificationGate(runner)
+    engine = RewriteEngine(provider, rng=random.Random(args.seed))
+    hof = HallOfFame()
+    inner = SelfRepairLoop(provider, runner, max_retries=args.retries) if args.inner_repair else None
+
+    genome_ids = store.list_ids()
+    if not genome_ids:
+        print("错误: 公理库为空，请先执行 rsi seed", file=sys.stderr)
+        return 1
+    seed = store.load(args.genome or genome_ids[-1])
+    tasks = _load_eval_tasks(args)
+
+    max_iters = args.generations * args.pop_size * (len(tasks) + 4) + 50
+    budget = IterationBudget(max_iters=max_iters, max_tokens=args.max_tokens, timeout_seconds=3600)
+    loop = OuterLoop(engine, gate, hof, inner=inner)
+    print(
+        f"演化启动: seed={seed.id} generations={args.generations} pop={args.pop_size} "
+        f"tasks={len(tasks)} inner_repair={bool(inner)}"
+    )
+    records = loop.run(
+        seed,
+        tasks,
+        generations=args.generations,
+        pop_size=args.pop_size,
+        budget=budget,
+        use_splice=args.splice,
+        concurrency=args.concurrency,
+    )
+
+    print("\n== 演化轨迹 ==")
+    for r in records:
+        print(
+            f"  gen {r.generation:>2}: best={r.best_total:.3f} mean={r.mean_total:.3f} "
+            f"hof={r.hof_total:.3f} best_l2={r.best_l2:.2f} cost={r.best_cost} "
+            f"escape={r.n_escape} regress_fail={r.n_regression_fail}"
+            + (" notes=" + ";".join(r.notes) if r.notes else "")
+        )
+
+    # M4 验收判定：不回退 + 成本效率（docs/IMPLEMENTATION_DESIGN.md M4）
+    base = records[0]
+    baseline_l2, baseline_cost = base.best_l2, base.mean_cost or base.best_cost
+    best = hof.best_fitness
+    regress_ok = best is not None and best.l2_regression >= baseline_l2
+    cost_delta = (best.cost_tokens - baseline_cost) / baseline_cost if baseline_cost and best else 0.0
+    cost_ok = cost_delta <= 0.10  # 允许 10% 以内波动，超出判为成本退化
+    print(
+        f"\n== M4 验收 ==\n"
+        f"  [不回退]     基线 L2={baseline_l2:.3f} → 冠军 L2={best.l2_regression if best else 0:.3f} "
+        f"→ {'✅ 通过' if regress_ok else '❌ 回退'}"
+    )
+    print(
+        f"  [成本效率]   基线 {baseline_cost:.0f} tokens/个体 → 冠军 {best.cost_tokens if best else 0} "
+        f"（{cost_delta:+.1%}）→ {'✅ 达标' if cost_ok else '❌ 成本退化'}"
+    )
+    if loop.rule_evolver is not None:
+        print("\n== 规则权重元演化（M5）==")
+        for name, s in loop.rule_evolver.summary().items():
+            print(
+                f"  {name:<14} ×{s['multiplier']:<6} weight={s['weight']:.3f} "
+                f"updates={s['updates']} avg_reward={s['avg_reward']:+.3f}"
+            )
+
+    best = hof.best
+    best_fitness = hof.best_fitness
+    if best is None or best_fitness is None:
+        print("错误: 演化未产出任何有效个体", file=sys.stderr)
+        return 1
+    lineage = store.save(best, message=f"evolve best gen{hof.entry.generation} total={best_fitness.total:.3f}")
+
+    runs_dir = Path("runs")
+    runs_dir.mkdir(exist_ok=True)
+    out = runs_dir / f"evolve_{time.strftime('%Y%m%d_%H%M%S')}.json"
+    out.write_text(
+        json.dumps(
+            {
+                "seed_id": seed.id,
+                "generations": args.generations,
+                "pop_size": args.pop_size,
+                "m4_verdict": {"no_regression": regress_ok, "cost_ok": cost_ok, "cost_delta": cost_delta},
+                "records": [r.to_dict() for r in records],
+                "best": {
+                    "id": best.id,
+                    "fitness": best_fitness.__dict__,
+                    "generation": hof.entry.generation,
+                    "lineage": lineage,
+                },
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    print(
+        f"\n== 冠军 ==\n  genome={best.id} gen={hof.entry.generation} "
+        f"total={best_fitness.total:.3f} l2={best_fitness.l2_regression:.2f}\n"
+        f"  已入库 commit={lineage[:8]}；轨迹已存 {out}"
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="rsi", description="LLM RSI 演化闭环")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("info", help="打印 LLM 配置摘要")
+    sub.add_parser("ping", help="LLM 连通性冒烟")
+    sub.add_parser("seed", help="将 axioms/ 目录入库为初始公理")
+    eval_p = sub.add_parser("evaluate", help="四层验证门评估（真实 LLM）")
+    eval_p.add_argument("--genome", help="Genome id（默认取最新）")
+    eval_p.add_argument("--tasks", type=int, default=3, help="评估任务数（默认 3）")
+    eval_p.add_argument("--humaneval", type=int, metavar="N", help="改用 HumanEval 前 N 题作为评测集")
+    eval_p.add_argument("--humaneval-offset", type=int, default=0, help="HumanEval 起始题号偏移")
+    eval_p.add_argument("--concurrency", type=int, default=1, help="并行评估线程数")
+    eval_p.add_argument("--full", action="store_true", help="运行全部任务")
+    evo_p = sub.add_parser("evolve", help="种群演化（真实 LLM，消耗预算）")
+    evo_p.add_argument("--generations", type=int, default=3, help="演化代数")
+    evo_p.add_argument("--pop-size", type=int, default=2, help="种群规模")
+    evo_p.add_argument("--tasks", type=int, default=3, help="评估任务数")
+    evo_p.add_argument("--humaneval", type=int, metavar="N", help="改用 HumanEval 前 N 题作为评测集")
+    evo_p.add_argument("--humaneval-offset", type=int, default=0, help="HumanEval 起始题号偏移")
+    evo_p.add_argument("--concurrency", type=int, default=1, help="并行评估线程数")
+    evo_p.add_argument("--full", action="store_true", help="使用全部任务")
+    evo_p.add_argument("--genome", help="起始 Genome id（默认取最新）")
+    evo_p.add_argument("--seed", type=int, default=42, help="随机种子")
+    evo_p.add_argument("--max-tokens", type=int, default=200_000, help="token 预算上限")
+    evo_p.add_argument("--splice", action="store_true", help="启用 splice 交叉")
+    evo_p.add_argument("--inner-repair", action="store_true", help="启用 InnerLoop 自修复")
+    evo_p.add_argument("--retries", type=int, default=2, help="自修复最大重试次数")
+    args = parser.parse_args(argv)
+
+    handlers = {
+        "info": cmd_info,
+        "ping": cmd_ping,
+        "seed": cmd_seed,
+        "evaluate": cmd_evaluate,
+        "evolve": cmd_evolve,
+    }
+    return handlers[args.command](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

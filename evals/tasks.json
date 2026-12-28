@@ -1,0 +1,32 @@
+[
+  {
+    "id": "add",
+    "prompt": "实现函数 add(a, b)，返回两整数之和。",
+    "test": "assert add(1, 2) == 3\nassert add(-5, 5) == 0\nassert add(0, 0) == 0"
+  },
+  {
+    "id": "is_palindrome",
+    "prompt": "实现函数 is_palindrome(s)，判断字符串 s 忽略大小写、忽略非字母数字字符后是否为回文，返回布尔值。",
+    "test": "assert is_palindrome('A man, a plan, a canal: Panama') == True\nassert is_palindrome('race a car') == False\nassert is_palindrome('') == True"
+  },
+  {
+    "id": "count_vowels",
+    "prompt": "实现函数 count_vowels(s)，统计字符串中元音字母（a e i o u，不区分大小写）的数量，返回整数。",
+    "test": "assert count_vowels('hello') == 2\nassert count_vowels('XYZ') == 0\nassert count_vowels('') == 0"
+  },
+  {
+    "id": "fizzbuzz",
+    "prompt": "实现函数 fizzbuzz(n)，返回列表：1 到 n 的每个数转为字符串，其中 3 的倍数替换为 'Fizz'，5 的倍数替换为 'Buzz'，两者公倍数替换为 'FizzBuzz'。",
+    "test": "assert fizzbuzz(5) == ['1', '2', 'Fizz', '4', 'Buzz']\nassert fizzbuzz(15)[-1] == 'FizzBuzz'\nassert fizzbuzz(0) == []"
+  },
+  {
+    "id": "max_subarray",
+    "prompt": "实现函数 max_subarray(nums)，返回整数数组中连续子数组的最大和（子数组至少包含一个元素）。",
+    "test": "assert max_subarray([-2, 1, -3, 4, -1, 2, 1, -5, 4]) == 6\nassert max_subarray([-3, -1, -2]) == -1\nassert max_subarray([5]) == 5"
+  },
+  {
+    "id": "reverse_words",
+    "prompt": "实现函数 reverse_words(s)，将句子按空格拆分后反转单词顺序，以单空格连接返回；首尾空格忽略，连续空格视为一个。",
+    "test": "assert reverse_words('the sky is blue') == 'blue is sky the'\nassert reverse_words('  hello   world  ') == 'world hello'\nassert reverse_words('single') == 'single'"
+  }
+]

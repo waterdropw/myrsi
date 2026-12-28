@@ -1,0 +1,33 @@
+# LLM Provider 配置
+# 迁移自 ~/.claude/settings.json：
+#   - 网关：内部 LLM 网关（Anthropic 协议兼容端点）
+#   - 模型：deepseek-v4.1-flash（settings 中的 "[1m]" 后缀是 Claude Code 客户端的
+#     1M 上下文变体标记，直连网关 API 不识别，已去除）
+# 凭据统一从 .env 读取，此处只放非敏感配置。
+
+provider:
+  protocol: anthropic          # anthropic | openai（预留）
+  base_url: ${ANTHROPIC_BASE_URL}
+  auth_token: ${ANTHROPIC_AUTH_TOKEN}
+  # 追加自定义请求头（对应 ANTHROPIC_CUSTOM_HEADERS）
+  extra_headers:
+    mt-email: ${MT_EMAIL}
+
+  # Anthropic /v1/messages 的追加路径（SDK 拼接规则：{base_url}/v1/messages）
+  messages_path: v1/messages
+
+  # 运行时参数（对应 CLAUDE_CODE_MAX_OUTPUT_TOKENS，按需调小以省预算）
+  max_output_tokens: 8192
+  temperature: 1.0
+
+# 角色分工（见 docs/IMPLEMENTATION_DESIGN.md 3.4 节）
+# 成本优化：变异器/执行用默认模型，评审升级模型时只改这里
+roles:
+  mutator:                     # 产生式规则变异器（Grammar Engine）
+    model: deepseek-v4.1-flash
+  reviewer:                    # L3 审计审判官 / splice 交叉规划
+    model: deepseek-v4.1-flash
+  executor:                    # 被演化 Agent 的执行模型
+    model: deepseek-v4.1-flash
+  small_fast:                  # 轻量任务（diff 判重、格式校验辅助）
+    model: deepseek-v4.1-flash

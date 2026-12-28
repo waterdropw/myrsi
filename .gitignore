@@ -1,0 +1,20 @@
+# 敏感配置（迁移自 ~/.claude/settings.json 的凭据）
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+
+# 演化运行产物
+runs/
+
+# LLM 磁盘缓存
+.cache/
+
+# 演化公理库（自管理 git 仓库，运行时数据不入版本库）
+axioms/.git/
+axioms/.rsi-store/
