@@ -157,9 +157,11 @@ def cmd_evolve(args: argparse.Namespace) -> int:
 
     print("\n== 演化轨迹 ==")
     for r in records:
+        quality_disp = f"{r.mean_strategy_quality:.3f}" if r.mean_strategy_quality is not None else "-"
         print(
             f"  gen {r.generation:>2}: best={r.best_total:.3f} mean={r.mean_total:.3f} "
             f"hof={r.hof_total:.3f} best_l2={r.best_l2:.2f} cost={r.best_cost} "
+            f"code_rw={r.n_code_rewrite} quality={quality_disp} "
             f"escape={r.n_escape} regress_fail={r.n_regression_fail}"
             + (" notes=" + ";".join(r.notes) if r.notes else "")
         )

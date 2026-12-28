@@ -117,10 +117,17 @@ class AxiomStore:
         )
 
     def list_ids(self) -> list[str]:
-        """列出全部 Genome id（按目录名）。"""
+        """列出全部 Genome id（按入库时间序——目录 mtime，[-1] 为最新）。
+
+        M10 修正：genome id 是随机 uuid，字母序 ≠ 时间序；此前按名字排序
+        导致调用方取 `ids[-1]` 当"最新"时拿到随机旧 genome（曾使演化
+        实际运行在不含策略插件的种子上）。
+        """
         if not self._genomes_dir.exists():
             return []
-        return sorted(p.name for p in self._genomes_dir.iterdir() if p.is_dir())
+        dirs = [p for p in self._genomes_dir.iterdir() if p.is_dir()]
+        dirs.sort(key=lambda p: p.stat().st_mtime)
+        return [p.name for p in dirs]
 
     def history(self, genome_id: str, limit: int = 20) -> list[str]:
         """返回某个 Genome 目录的提交历史（血统追溯）。"""

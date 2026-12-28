@@ -35,6 +35,8 @@ class GenerationRecord:
     best_cost: int = 0           # 最优个体的评估成本（M4 验收：成本效率）
     mean_cost: float = 0.0       # 本代新评估个体的平均评估成本
     rule_weights: dict[str, float] = field(default_factory=dict)  # 归一化规则权重快照（M5）
+    n_code_rewrite: int = 0        # 本代 applied 的 rewrite_code 次数（M10 观测）
+    mean_strategy_quality: float | None = None  # 本代策略质量分均值（M10 观测）
     n_escape: int = 0        # 被淘汰（total==0）的个体数
     n_regression_fail: int = 0
     n_inner_repair: int = 0
@@ -51,6 +53,8 @@ class GenerationRecord:
             "best_cost": self.best_cost,
             "mean_cost": self.mean_cost,
             "rule_weights": self.rule_weights,
+            "n_code_rewrite": self.n_code_rewrite,
+            "mean_strategy_quality": self.mean_strategy_quality,
             "n_escape": self.n_escape,
             "n_regression_fail": self.n_regression_fail,
             "n_inner_repair": self.n_inner_repair,
@@ -236,5 +240,21 @@ class OuterLoop:
                 1
                 for g, f in scored
                 if f is not None and g.meta.get("gate_report", {}).get("l2_regression_fail")
+            ),
+            n_code_rewrite=sum(
+                1
+                for g, _ in population
+                for t in g.meta.get("rewrite_traces", [])
+                if t.get("rule") == "rewrite_code" and t.get("status") == "applied"
+            ),
+            mean_strategy_quality=(
+                sum(quals) / len(quals)
+                if (quals := [
+                    d.get("quality")
+                    for g, _ in population
+                    for d in g.meta.get("gate_report", {}).get("task_details", [])
+                    if d.get("stage") == "l25" and d.get("quality") is not None
+                ])
+                else None
             ),
         )
