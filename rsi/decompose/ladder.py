@@ -24,6 +24,14 @@ _DECOMPOSE_SYSTEM = (
     "并给出该变体的验证测试。保持函数签名风格与 check(candidate) 测试协议一致。只返回要求的 JSON。"
 )
 
+# 多分支生成：各兄弟采用不同的简化策略（几何替换的多个投影方向）
+_SIMPLIFY_STRATEGIES = (
+    "缩小问题规模（如减少输入长度/元素个数）",
+    "放宽约束（如去掉边界情况/特殊值处理）",
+    "拆分子函数（把原任务中最难的一个子步骤独立成变体）",
+    "降低精度要求（如从精确匹配改为前缀/近似判断）",
+)
+
 
 @dataclass
 class SubProblem:
@@ -100,20 +108,36 @@ class LadderDecomposer:
         self._genome = genome
         self._max_depth = max_depth
 
-    def decompose(self, task: Task, budget: IterationBudget) -> LadderTree:
-        """递归生成难度递减的变体树（仅分解，不求解）。"""
+    def decompose(
+        self,
+        task: Task,
+        budget: IterationBudget,
+        branching: int = 1,
+        max_nodes: int = 16,
+    ) -> LadderTree:
+        """递归生成难度递减的变体树（仅分解，不求解）。
+
+        branching>1 时每层生成多个兄弟变体（各采用不同简化策略），
+        下一层沿每个兄弟继续展开（节点总数受 max_nodes 保护防爆炸）。
+        """
         tree = LadderTree(root_id=task.id)
         tree.add(SubProblem(level=0, task=task))
-        current = task
+        frontier = [task]
         for level in range(1, self._max_depth + 1):
-            if budget.exhausted:
+            next_frontier: list[Task] = []
+            for parent_task in frontier:
+                for k in range(max(1, branching)):
+                    if budget.exhausted or len(tree.nodes) >= max_nodes:
+                        return tree
+                    variant = self._make_variant(parent_task, level, task.id, strategy_index=k)
+                    if variant is None:
+                        continue  # LLM 拒绝简化或输出非法 → 该分支终止
+                    budget.charge(tokens=300, iters=1)
+                    tree.add(SubProblem(level=level, task=variant, parent_id=parent_task.id))
+                    next_frontier.append(variant)
+            frontier = next_frontier
+            if not frontier:
                 break
-            variant = self._make_variant(current, level, task.id)
-            if variant is None:
-                break  # LLM 拒绝继续简化或输出非法 → 停止该分支
-            budget.charge(tokens=300, iters=1)
-            tree.add(SubProblem(level=level, task=variant, parent_id=current.id))
-            current = variant
         return tree
 
     def solve_bottom_up(self, tree: LadderTree, budget: IterationBudget) -> LadderTree:
@@ -134,11 +158,14 @@ class LadderDecomposer:
 
     # ---------- 内部 ----------
 
-    def _make_variant(self, task: Task, level: int, root_id: str) -> Task | None:
+    def _make_variant(
+        self, task: Task, level: int, root_id: str, strategy_index: int = 0
+    ) -> Task | None:
+        strategy = _SIMPLIFY_STRATEGIES[strategy_index % len(_SIMPLIFY_STRATEGIES)]
         prompt = (
             f"原任务：\n{task.prompt}\n\n原任务验证测试：\n{task.test}\n\n"
-            "请生成一个难度降低一级的同构变体：同样的函数签名风格，"
-            "但逻辑更简单（如减少边界情况/缩小问题规模/放宽约束）。"
+            f"请生成一个难度降低一级的同构变体，简化策略：{strategy}。"
+            "同样的函数签名风格，但逻辑更简单。"
             '返回 JSON：{"task_id": "...", "prompt": "变体任务描述（含函数签名代码块）", '
             '"test": "变体验证测试（check(candidate) 形式，末尾含 check(<entry>) 与 print(\'ALL_PASS\')）", '
             '"entry_point": "入口函数名"}'
@@ -159,7 +186,7 @@ class LadderDecomposer:
             variant_test = f"{variant_test}\ncheck({entry})"
         if "ALL_PASS" not in variant_test:
             variant_test = f"{variant_test}\nprint('ALL_PASS')"
-        tid = str(plan.get("task_id", "")) or f"{root_id}_L{level}"
+        tid = str(plan.get("task_id", "")) or f"{root_id}_L{level}S{strategy_index}"
         return Task(id=f"{tid}#L{level}", prompt=variant_prompt, test=variant_test)
 
     def _solve_one(self, tree: LadderTree, node: SubProblem, budget: IterationBudget) -> bool:

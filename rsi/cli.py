@@ -28,6 +28,7 @@ from rsi.grammar.rewrite_engine import RewriteEngine
 from rsi.llm.provider import LLMProvider, load_config
 from rsi.loop.hall_of_fame import HallOfFame
 from rsi.loop.inner_loop import SelfRepairLoop
+from rsi.loop.longrun import LongRunHarness
 from rsi.loop.outer_loop import OuterLoop
 from rsi.verify.gate import VerificationGate
 from rsi.verify.harness_runner import HarnessRunner
@@ -243,8 +244,8 @@ def cmd_decompose(args: argparse.Namespace) -> int:
     )
     decomposer = LadderDecomposer(provider, runner=runner, genome=genome, max_depth=args.depth)
 
-    print(f"分解 HumanEval/{args.humaneval_id}（depth={args.depth}, solve={args.solve}）")
-    tree = decomposer.decompose(task, budget)
+    print(f"分解 HumanEval/{args.humaneval_id}（depth={args.depth}, branching={args.branching}, solve={args.solve}）")
+    tree = decomposer.decompose(task, budget, branching=args.branching, max_nodes=args.max_nodes)
     if args.solve:
         tree = decomposer.solve_bottom_up(tree, budget)
 
@@ -335,6 +336,52 @@ def cmd_execute(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_longrun(args: argparse.Namespace) -> int:
+    """P4：长程稳定性压测（连续多轮全链路，韧性/不回退/上下文受控/作弊拦截）。"""
+    store = AxiomStore(Path("axioms/.rsi-store"))
+    genome_ids = store.list_ids()
+    if not genome_ids:
+        print("错误: 公理库为空，请先执行 rsi seed", file=sys.stderr)
+        return 1
+    genome = store.load(args.genome or genome_ids[-1])
+    cfg = load_config()
+    provider = LLMProvider(cfg)
+    runner = HarnessRunner(provider)
+    gate = VerificationGate(runner)
+
+    tasks = load_humaneval_tasks(limit=args.humaneval)
+    budget_per_round = IterationBudget(
+        max_iters=args.humaneval * 3 + 30, max_tokens=args.max_tokens, timeout_seconds=1800
+    )
+    harness = LongRunHarness(provider, runner, gate, genome, decompose_depth=args.depth)
+    report = harness.run(tasks, rounds=args.rounds, budget_per_round=budget_per_round)
+
+    print(
+        f"长程压测启动: rounds={args.rounds} tasks={len(tasks)} "
+        f"depth={args.depth} genome={genome.id}"
+    )
+    print("\n== 逐轮记录 ==")
+    for r in report.rounds:
+        print(
+            f"  round {r.round_idx}: eval={'✅' if r.evaluate_ok else '❌'} "
+            f"exec={'✅' if r.execute_ok else '❌'} fitness={r.fitness_total:.3f} "
+            f"ctx={r.context_chars}c traj={r.trajectories} blocks={r.n_gate_blocks} "
+            f"{r.elapsed_s}s" + (f" CRASH: {r.crash}" if r.crash else "")
+        )
+    verdict = report.to_dict()
+    print("\n== P4 稳定性判定 ==")
+    print(f"  零崩溃: {'✅' if report.n_crashes == 0 else '❌ ' + str(report.n_crashes)}")
+    print(f"  适应度不回退: {'✅' if report.fitness_monotonic else '❌'}")
+    print(f"  门拦截计数: {report.n_gate_blocks}（防线持续生效）")
+    print(f"  总上下文字符: {report.total_context_chars}")
+    print(f"  总判定: {'✅ 稳定' if report.stable else '❌ 不稳定'}")
+
+    out = Path("runs") / f"longrun_{time.strftime('%Y%m%d_%H%M%S')}.json"
+    out.write_text(json.dumps(verdict, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"\n稳定性报告已存 {out}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="rsi", description="LLM RSI 演化闭环")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -365,6 +412,8 @@ def main(argv: list[str] | None = None) -> int:
     decomp_p = sub.add_parser("decompose", help="LADDER 递归分解 + 数据飞轮（M6）")
     decomp_p.add_argument("--humaneval-id", type=int, required=True, help="HumanEval 绝对题号")
     decomp_p.add_argument("--depth", type=int, default=3, help="分解层数（含原任务共 depth+1 层）")
+    decomp_p.add_argument("--branching", type=int, default=1, help="每层兄弟变体数（>1 为多分支，各用不同简化策略）")
+    decomp_p.add_argument("--max-nodes", type=int, default=16, help="分解树节点上限（防爆炸）")
     decomp_p.add_argument("--solve", action="store_true", help="自底向上求解各层变体")
     decomp_p.add_argument("--distill", action="store_true", help="分解策略回流公理库")
     decomp_p.add_argument("--genome", help="用于求解的 Genome id（默认取最新）")
@@ -375,6 +424,12 @@ def main(argv: list[str] | None = None) -> int:
     exec_p.add_argument("--distill", action="store_true", help="执行经验回流公理库")
     exec_p.add_argument("--genome", help="用于求解的 Genome id（默认取最新）")
     exec_p.add_argument("--max-tokens", type=int, default=100_000, help="token 预算")
+    lr_p = sub.add_parser("longrun", help="P4 长程稳定性压测（连续多轮全链路）")
+    lr_p.add_argument("--rounds", type=int, default=3, help="压测轮数")
+    lr_p.add_argument("--humaneval", type=int, default=5, help="每轮评估的 HumanEval 题数")
+    lr_p.add_argument("--depth", type=int, default=2, help="每轮分解深度")
+    lr_p.add_argument("--genome", help="Genome id（默认取最新）")
+    lr_p.add_argument("--max-tokens", type=int, default=200_000, help="token 预算")
     args = parser.parse_args(argv)
 
     handlers = {
@@ -385,6 +440,7 @@ def main(argv: list[str] | None = None) -> int:
         "evolve": cmd_evolve,
         "decompose": cmd_decompose,
         "execute": cmd_execute,
+        "longrun": cmd_longrun,
     }
     return handlers[args.command](args)
 
