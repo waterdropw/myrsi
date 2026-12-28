@@ -20,8 +20,10 @@ from pathlib import Path
 from rsi.core.axiom_store import AxiomStore
 from rsi.core.budget import IterationBudget
 from rsi.core.genome import Genome
+from rsi.decompose.context import AperturePolicy
 from rsi.decompose.data_flywheel import TrajectoryCollector, distill_skill_text
 from rsi.decompose.ladder import LadderDecomposer
+from rsi.decompose.tree_executor import TreeExecutor
 from rsi.grammar.rewrite_engine import RewriteEngine
 from rsi.llm.provider import LLMProvider, load_config
 from rsi.loop.hall_of_fame import HallOfFame
@@ -274,6 +276,65 @@ def cmd_decompose(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_execute(args: argparse.Namespace) -> int:
+    """P3/M7：分解树 → 可执行推理子图（孔径注入 + 多分支聚合 + 用量报告）。"""
+    store = AxiomStore(Path("axioms/.rsi-store"))
+    genome_ids = store.list_ids()
+    if not genome_ids:
+        print("错误: 公理库为空，请先执行 rsi seed", file=sys.stderr)
+        return 1
+    genome = store.load(args.genome or genome_ids[-1])
+    cfg = load_config()
+    provider = LLMProvider(cfg)
+    runner = HarnessRunner(provider)
+
+    task = load_humaneval_tasks(limit=1, offset=args.humaneval_id)[0]
+    budget = IterationBudget(
+        max_iters=args.depth * 8 + 24, max_tokens=args.max_tokens, timeout_seconds=1800
+    )
+    decomposer = LadderDecomposer(provider, max_depth=args.depth)
+    tree = decomposer.decompose(task, budget)
+    executor = TreeExecutor(runner, genome, budget, policy=AperturePolicy())
+    tree, report = executor.execute(tree)
+
+    print(f"树执行 HumanEval/{args.humaneval_id}（depth={args.depth}，纯推理侧多尺度推理）")
+    print("\n== 执行轨迹（自底向上）==")
+    for u in report.usage:
+        mark = "✅" if u.task_id in report.verified_ids else "❌"
+        print(
+            f"  L{u.level} [{mark}] aperture={u.aperture:<7} "
+            f"prompt={u.prompt_chars:>5}c hint={u.hint_chars:>5}c"
+            + (" (truncated)" if u.truncated else "")
+            + f"  {u.task_id}"
+        )
+    print(
+        "\n== 上下文用量 ==\n"
+        f"  总 prompt 字符: {report.total_prompt_chars}\n"
+        f"  孔径降级（full→summary）: {report.n_aperture_downgrades} 次\n"
+        f"  根节点验证: {'✅' if report.root_verified else '❌'}"
+    )
+
+    collector = TrajectoryCollector()
+    written = collector.add_from_tree(tree, genome_id=genome.id, root_task_id=task.id)
+    print(f"\n== 数据飞轮 ==\n  已验证轨迹入库: {written} 条 → {collector.latest_path}")
+
+    if args.distill and tree.verified_chain():
+        skill = distill_skill_text(tree, task.id)
+        skill_file = next((p for p in sorted(genome.files) if p.startswith("SKILLS/")), None)
+        if skill_file:
+            distilled = Genome(
+                files={
+                    **genome.files,
+                    skill_file: genome.files[skill_file].rstrip() + "\n\n" + skill,
+                },
+                generation=genome.generation + 1,
+                meta={"source": "distill_execute"},
+            )
+            lineage = store.save(distilled, message=f"distill execute {task.id}")
+            print(f"  Skill 已回流公理库: commit={lineage[:8]}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="rsi", description="LLM RSI 演化闭环")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -308,6 +369,12 @@ def main(argv: list[str] | None = None) -> int:
     decomp_p.add_argument("--distill", action="store_true", help="分解策略回流公理库")
     decomp_p.add_argument("--genome", help="用于求解的 Genome id（默认取最新）")
     decomp_p.add_argument("--max-tokens", type=int, default=100_000, help="token 预算")
+    exec_p = sub.add_parser("execute", help="分解树执行：多尺度推理子图 + 孔径注入（P3/M7）")
+    exec_p.add_argument("--humaneval-id", type=int, required=True, help="HumanEval 绝对题号")
+    exec_p.add_argument("--depth", type=int, default=3, help="分解层数")
+    exec_p.add_argument("--distill", action="store_true", help="执行经验回流公理库")
+    exec_p.add_argument("--genome", help="用于求解的 Genome id（默认取最新）")
+    exec_p.add_argument("--max-tokens", type=int, default=100_000, help="token 预算")
     args = parser.parse_args(argv)
 
     handlers = {
@@ -317,6 +384,7 @@ def main(argv: list[str] | None = None) -> int:
         "evaluate": cmd_evaluate,
         "evolve": cmd_evolve,
         "decompose": cmd_decompose,
+        "execute": cmd_execute,
     }
     return handlers[args.command](args)
 

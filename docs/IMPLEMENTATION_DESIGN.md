@@ -384,3 +384,22 @@ Sibling Verification：兄弟子问题互相校验答案一致性
 - 3 条已验证轨迹入 `runs/trajectories/trajectories_20261228.jsonl`（GRPO 训练数据格式）
 - 分解策略已回流公理库（commit 33358f43）
 - 91 个单测全绿。**M6 关闭**——M1~M6 全部交付，RSI 闭环 + 数据飞轮双通道齐备。
+
+---
+
+## 13. M7 交付记录（P3 第一批，已完成）
+
+P3「上下文与多尺度推理」的核心机制，全部**纯推理侧**（不涉及训练）：
+
+| 交付物 | 文件 | 说明 |
+|---|---|---|
+| Context Aperture | `rsi/decompose/context.py` | 孔径三态：`none`（叶层，无子层解法）/ `full`（子层解法全文注入）/ `summary`（解法超预算时降级为骨架摘要：保留签名/return 行，细节滤除）。孔径切换只改变"给模型看什么" |
+| 预算分配器 | 同上 `fit_budget` | 最终 prompt 不得超字符预算；超限按"先压提示、再截任务尾部"降级（任务描述优先保全） |
+| 子层解法卫生检查 | 同上 `sanitize_child_solution` | 语法不合法的子层解法不上传父层（防上下文污染） |
+| 树执行器 | `rsi/decompose/tree_executor.py` | 分解树 → 可执行推理子图：自底向上执行、**兄弟节点解法聚合**注入父层、孔径降级、逐层用量报告 |
+| CLI | `rsi execute --humaneval-id N --depth D [--distill]` | 执行轨迹（逐层孔径/字符数/截断标记）+ 上下文用量汇总 + 飞轮入库 + 可选回流 |
+
+**验收（2026-12-28 真实冒烟，runs/m7_smoke.log，HumanEval/0 depth=2）**：
+- 三层全部沙盒验证通过；孔径逐层正确：L2=none（叶）、L1=full（hint 355c）、L0=full（hint 454c）
+- 总 prompt 字符 2329（受控，未触发降级——降级路径由单测覆盖：两个大解法聚合溢出时正确切 summary）
+- 103 个单测全绿。**M7 关闭**。P3 剩余项：递归推理子图的更深上下文管理（跨层 Context Aperture 动态调节）留待后续按需扩展。

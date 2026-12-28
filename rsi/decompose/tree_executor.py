@@ -1,0 +1,110 @@
+"""树执行器：把 LADDER 分解树升级为可执行的推理子图（P3 核心，纯推理侧）。
+
+与 LadderDecomposer.solve_bottom_up 的区别：
+- 支持多分支树（同层多兄弟节点，解法聚合后注入父层）
+- 孔径感知：子层解法按 AperturePolicy 降级注入（full → summary → none）
+- 上下文用量报告：逐层记录孔径模式与字符消耗（P3 验收指标）
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from rsi.core.budget import IterationBudget
+from rsi.core.genome import Genome
+from rsi.decompose.context import AperturePolicy, ContextUsage, sanitize_child_solution
+from rsi.decompose.ladder import LadderTree, SubProblem
+from rsi.verify.harness_runner import HarnessRunner
+from rsi.verify.tasks import Task
+
+
+@dataclass
+class ExecutionReport:
+    """一次树执行的汇总报告（P3 验收依据）。"""
+
+    usage: list[ContextUsage] = field(default_factory=list)
+    verified_ids: list[str] = field(default_factory=list)
+    root_verified: bool = False
+
+    @property
+    def total_prompt_chars(self) -> int:
+        return sum(u.prompt_chars for u in self.usage)
+
+    @property
+    def n_aperture_downgrades(self) -> int:
+        return sum(1 for u in self.usage if u.aperture == "summary")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "root_verified": self.root_verified,
+            "verified_ids": self.verified_ids,
+            "total_prompt_chars": self.total_prompt_chars,
+            "n_aperture_downgrades": self.n_aperture_downgrades,
+            "usage": [u.to_dict() for u in self.usage],
+        }
+
+
+class TreeExecutor:
+    """自底向上执行分解树：兄弟聚合 → 孔径注入 → 沙盒验证。"""
+
+    def __init__(
+        self,
+        runner: HarnessRunner,
+        genome: Genome,
+        budget: IterationBudget,
+        policy: AperturePolicy | None = None,
+    ):
+        self._runner = runner
+        self._genome = genome
+        self._budget = budget
+        self._policy = policy or AperturePolicy()
+
+    def execute(self, tree: LadderTree) -> tuple[LadderTree, ExecutionReport]:
+        """执行整棵树（原地更新节点验证状态与解法），返回 (tree, report)。"""
+        report = ExecutionReport()
+        by_parent: dict[str | None, list[SubProblem]] = {}
+        for node in tree.nodes.values():
+            by_parent.setdefault(node.parent_id, []).append(node)
+
+        # 自底向上：最简层先执行
+        for level_nodes in reversed(tree.levels_descending_difficulty()):
+            for node in level_nodes:
+                if self._budget.exhausted:
+                    return tree, report
+                children = by_parent.get(node.task_id, [])
+                child_solutions = [
+                    s for s in (sanitize_child_solution(c.solution) for c in children) if s
+                ]
+                prompt, aperture, truncated = self._policy.build_prompt(
+                    node.level, node.task.prompt, child_solutions
+                )
+                verified = self._solve_node(node, prompt)
+                report.usage.append(
+                    ContextUsage(
+                        level=node.level,
+                        task_id=node.task_id,
+                        aperture=aperture,
+                        prompt_chars=len(prompt),
+                        hint_chars=sum(len(s) for s in child_solutions),
+                        truncated=truncated,
+                    )
+                )
+                if verified:
+                    report.verified_ids.append(node.task_id)
+                    if node.task_id == tree.root_id:
+                        report.root_verified = True
+        return tree, report
+
+    # ---------- 内部 ----------
+
+    def _solve_node(self, node: SubProblem, prompt: str) -> bool:
+        solve_task = Task(id=node.task.id, prompt=prompt, test=node.task.test)
+        results, score = self._runner.run_tasks(self._genome, [solve_task])
+        self._budget.charge(tokens=sum(r.tokens for r in results), iters=1)
+        if score != 1.0:
+            return False
+        solution, _ = self._runner._solve(self._genome, solve_task)
+        node.solution = solution
+        node.verified = True
+        return True

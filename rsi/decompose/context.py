@@ -1,0 +1,143 @@
+"""Context Aperture（上下文孔径）：多尺度推理的上下文供给策略。
+
+核心思想（docs/PROJECT_PLAN.md P3）：
+- 粗粒度（向上汇聚）：子层解法以"摘要孔径"注入父层——只保留签名与骨架，细节被孔径滤除
+- 细粒度（执行层）：节点自身求解时使用"全量孔径"——任务全文 + 子层提示全文
+- 预算分配：无论孔径模式，最终 prompt 不得超过字符预算；超限按
+  提示 → 任务 的顺序降级（先压提示，再截任务尾部）
+
+这是纯推理侧机制：孔径切换只改变"给模型看什么"，不涉及任何训练。
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+ELLIPSIS_MARK = "\n# ...（孔径滤除：细节已压缩）\n"
+
+
+@dataclass
+class ContextUsage:
+    """一次树执行的上下文用量统计（P3 验收指标）。"""
+
+    level: int
+    task_id: str
+    aperture: str          # full | summary | none
+    prompt_chars: int
+    hint_chars: int
+    truncated: bool
+
+    def to_dict(self) -> dict:
+        return {
+            "level": self.level,
+            "task_id": self.task_id,
+            "aperture": self.aperture,
+            "prompt_chars": self.prompt_chars,
+            "hint_chars": self.hint_chars,
+            "truncated": self.truncated,
+        }
+
+
+def compress_solution(solution: str, max_chars: int = 400) -> str:
+    """把子层解法压缩为"骨架摘要"（粗孔径）：保留签名/docstring/return 行，滤除细节。
+
+    摘要价值：让父层知道"已经有什么了、入口是什么"，而无需携带全部实现。
+    """
+    if len(solution) <= max_chars:
+        return solution
+    kept: list[str] = []
+    for line in solution.splitlines():
+        stripped = line.strip()
+        is_skeleton = stripped.startswith(
+            ("def ", "class ", "return", "yield", "@", '"""', "'''", "#")
+        ) or stripped == ""
+        if is_skeleton:
+            kept.append(line)
+    skeleton = "\n".join(kept).strip()
+    if len(skeleton) > max_chars:
+        skeleton = skeleton[:max_chars].rsplit("\n", 1)[0]
+    return skeleton + ELLIPSIS_MARK
+
+
+def fit_budget(task_prompt: str, hint: str, max_chars: int) -> tuple[str, bool]:
+    """把 (任务提示 + 子层提示) 装入 max_chars 预算，返回 (prompt, 是否发生截断)。
+
+    降级顺序：先压缩/截断子层提示，再截断任务尾部（任务描述优先保全）。
+    """
+    total = len(task_prompt) + len(hint)
+    if total <= max_chars:
+        return task_prompt + hint, False
+    # 1) 压提示
+    over = total - max_chars
+    if hint and over > 0:
+        hint = hint[: max(0, len(hint) - over)]
+        hint += "\n# ...（提示已按预算截断）\n"
+        total = len(task_prompt) + len(hint)
+    if total <= max_chars:
+        return task_prompt + hint, True
+    # 2) 仍超限 → 截任务尾部
+    keep = max(0, max_chars - len(hint))
+    truncated_task = task_prompt[:keep].rsplit("\n", 1)[0] if keep < len(task_prompt) else task_prompt
+    return truncated_task + hint, True
+
+
+class AperturePolicy:
+    """决定某层节点求解时应使用的孔径模式。"""
+
+    def __init__(self, summary_max_chars: int = 400, prompt_max_chars: int = 8000):
+        self.summary_max_chars = summary_max_chars
+        self.prompt_max_chars = prompt_max_chars
+
+    def build_prompt(
+        self, level: int, task_prompt: str, child_solutions: list[str]
+    ) -> tuple[str, str, bool]:
+        """构造节点求解 prompt。
+
+        返回 (prompt, aperture 模式, 是否截断)。
+        - 叶语义（无子层解法）：孔径关闭（none）
+        - 有子层解法：细粒度 full 孔径——若全文可容纳；否则降级为 summary 孔径
+        """
+        if not child_solutions:
+            prompt, truncated = fit_budget(task_prompt, "", self.prompt_max_chars)
+            return prompt, "none", truncated
+
+        hint_full = "\n\n".join(
+            f"参考子任务 {i + 1} 的实现：\n```python\n{s}\n```"
+            for i, s in enumerate(child_solutions)
+        )
+        full_prompt, truncated_full = fit_budget(
+            task_prompt, "\n\n" + hint_full, self.prompt_max_chars
+        )
+        if not truncated_full:
+            return full_prompt, "full", False
+
+        # 降级：粗孔径——子层解法只保留骨架
+        hint_summary = "\n\n".join(
+            f"参考子任务 {i + 1} 的实现骨架：\n```python\n{compress_solution(s, self.summary_max_chars)}\n```"
+            for i, s in enumerate(child_solutions)
+        )
+        prompt, truncated = fit_budget(task_prompt, "\n\n" + hint_summary, self.prompt_max_chars)
+        return prompt, "summary", truncated
+
+
+_CODE_LINE = re.compile(r"^\s*(def |class |return |yield |@|if |for |while )")
+
+
+def quick_lint(solution: str) -> bool:
+    """轻量语法自查：至少包含一个 def 且能 compile（避免明显残缺注入父层）。"""
+    if "def " not in solution:
+        return False
+    try:
+        compile(solution, "<aperture>", "exec")
+        return True
+    except SyntaxError:
+        return False
+
+
+def sanitize_child_solution(solution: str) -> str | None:
+    """子层解法上传前的卫生检查：语法不合法返回 None（不污染父层上下文）。"""
+    cleaned = solution.strip()
+    if cleaned and quick_lint(cleaned):
+        return cleaned
+    return None
