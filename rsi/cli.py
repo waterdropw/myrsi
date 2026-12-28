@@ -128,6 +128,13 @@ def cmd_evolve(args: argparse.Namespace) -> int:
     runner = HarnessRunner(provider)
     gate = VerificationGate(runner)
     engine = RewriteEngine(provider, rng=random.Random(args.seed))
+    if args.code_only:
+        # M11：策略纯化模式——只变异 STRATEGIES/*.py，规避文本变异的 L2 噪声，
+        # 使策略质量改进直接转化为 total 提升（HOF 可捕捉）。
+        engine.set_weights(
+            {name: (100.0 if name == "rewrite_code" else 0.001) for name in engine.rule_names}
+        )
+        print("模式: code-only（仅策略代码变异）")
     hof = HallOfFame()
     inner = SelfRepairLoop(provider, runner, max_retries=args.retries) if args.inner_repair else None
 
@@ -138,8 +145,8 @@ def cmd_evolve(args: argparse.Namespace) -> int:
     seed = store.load(args.genome or genome_ids[-1])
     tasks = _load_eval_tasks(args)
 
-    max_iters = args.generations * args.pop_size * (len(tasks) + 4) + 50
-    budget = IterationBudget(max_iters=max_iters, max_tokens=args.max_tokens, timeout_seconds=3600)
+    max_iters = args.generations * args.pop_size * (len(tasks) * 2 + 8) + 100
+    budget = IterationBudget(max_iters=max_iters, max_tokens=args.max_tokens, timeout_seconds=7200)
     loop = OuterLoop(engine, gate, hof, inner=inner)
     print(
         f"演化启动: seed={seed.id} generations={args.generations} pop={args.pop_size} "
@@ -411,6 +418,7 @@ def main(argv: list[str] | None = None) -> int:
     evo_p.add_argument("--splice", action="store_true", help="启用 splice 交叉")
     evo_p.add_argument("--inner-repair", action="store_true", help="启用 InnerLoop 自修复")
     evo_p.add_argument("--retries", type=int, default=2, help="自修复最大重试次数")
+    evo_p.add_argument("--code-only", action="store_true", help="策略纯化模式：仅 rewrite_code 变异")
     decomp_p = sub.add_parser("decompose", help="LADDER 递归分解 + 数据飞轮（M6）")
     decomp_p.add_argument("--humaneval-id", type=int, required=True, help="HumanEval 绝对题号")
     decomp_p.add_argument("--depth", type=int, default=3, help="分解层数（含原任务共 depth+1 层）")

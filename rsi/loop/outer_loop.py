@@ -118,13 +118,14 @@ class OuterLoop:
         records.append(self._record(0, [], population))
 
         for gen in range(1, generations + 1):
-            # 1) 重写产生子代
+            # 1) 重写产生子代（重写统计在评估前采集，避免预算耗尽时漏计）
             offspring: list[tuple[Genome, Genome, Fitness | None]] = []
             for genome, pfit in population:
                 if budget.exhausted:
                     break
                 child, _ = self._engine.rewrite(genome, budget)
                 offspring.append((child, genome, pfit))
+            code_rewrites = self._count_code_rewrites(offspring)
             if use_splice and len(offspring) >= 2 and not budget.exhausted:
                 from rsi.grammar.operators import op_splice
 
@@ -173,7 +174,7 @@ class OuterLoop:
                 survivors.append((hof_best, self._hof.best_fitness))
             population = survivors
 
-            records.append(self._record(gen, scored, population))
+            records.append(self._record(gen, scored, population, code_rewrites=code_rewrites))
             if budget.exhausted:
                 records[-1].notes.append("budget exhausted, evolution stopped early")
                 break
@@ -206,11 +207,23 @@ class OuterLoop:
         failed_ids = {d["id"] for d in report.get("task_details", []) if not d["passed"]}
         return [t for t in tasks if t.id in failed_ids]
 
+    def _count_code_rewrites(
+        self, offspring: list[tuple[Genome, Genome, Fitness | None]]
+    ) -> int:
+        """统计本代 offspring 中 applied 的 rewrite_code 次数（含未评估子代，M11）。"""
+        return sum(
+            1
+            for child, _, _ in offspring
+            for t in child.meta.get("rewrite_traces", [])
+            if t.get("rule") == "rewrite_code" and t.get("status") == "applied"
+        )
+
     def _record(
         self,
         generation: int,
         scored: list[tuple[Genome, Fitness | None]],
         population: list[tuple[Genome, Fitness | None]],
+        code_rewrites: int = 0,
     ) -> GenerationRecord:
         totals = [f.total for _, f in scored if f is not None]
         all_totals = [f.total for _, f in population if f is not None]
@@ -241,12 +254,7 @@ class OuterLoop:
                 for g, f in scored
                 if f is not None and g.meta.get("gate_report", {}).get("l2_regression_fail")
             ),
-            n_code_rewrite=sum(
-                1
-                for g, _ in population
-                for t in g.meta.get("rewrite_traces", [])
-                if t.get("rule") == "rewrite_code" and t.get("status") == "applied"
-            ),
+            n_code_rewrite=code_rewrites,
             mean_strategy_quality=(
                 sum(quals) / len(quals)
                 if (quals := [

@@ -275,7 +275,8 @@ def op_rewrite_code(genome: Genome, provider: MutatorProvider, rng: random.Rando
     if not new_src or new_src == content:
         return genome, RewriteTrace(rule.name, path, "skipped", "no change"), _estimate_tokens(prompt)
     # 基本卫生：必须能 compile 且定义对应入口（进一步规格验证由 L2.5 沙盒把关）
-    from rsi.decompose.strategy_spec import strategy_entry
+    from rsi.decompose.strategy_spec import build_strategy_check_script, strategy_entry
+    from rsi.verify.sandbox import run_script
 
     try:
         compile(new_src, path, "exec")
@@ -286,13 +287,42 @@ def op_rewrite_code(genome: Genome, provider: MutatorProvider, rng: random.Rando
     if entry and f"def {entry}" not in new_src:
         return genome, RewriteTrace(rule.name, path, "skipped", f"entry fn missing: {entry}"), \
             _estimate_tokens(prompt)
+
+    # M11 提交前自检 + 错误反馈修复循环：规格失败时把断言错误喂回 LLM 重试一次
+    # （论文 "small steps need fresh evidence"——规格错误信息就是新证据）
+    tokens = _estimate_tokens(prompt + out)
+    check = run_script(build_strategy_check_script(path, new_src), timeout=30)
+    spec_ok = check.exit_code == 0 and "ALL_PASS" in check.stdout
+    if not spec_ok:
+        err_tail = (check.stderr.strip() or check.stdout.strip())[-400:]
+        repair_prompt = (
+            prompt
+            + "\n\n你上一次给出的实现未通过规格自检，失败信息（截取）：\n"
+            + err_tail
+            + "\n\n请修复问题后重新给出完整源码（仍然只返回完整 Python 源码）。"
+        )
+        out2 = provider.complete("mutator", repair_prompt, system=_MUTATOR_SYSTEM, cache=False)
+        new_src2 = extract_code_block(out2) if "```" in out2 else out2.strip()
+        tokens += _estimate_tokens(repair_prompt + out2)
+        if new_src2 and new_src2 != new_src and "def" in new_src2:
+            try:
+                compile(new_src2, path, "exec")
+            except SyntaxError:
+                new_src2 = ""
+            if new_src2:
+                check2 = run_script(build_strategy_check_script(path, new_src2), timeout=30)
+                if check2.exit_code == 0 and "ALL_PASS" in check2.stdout:
+                    new_src, spec_ok = new_src2, True
+    if not spec_ok:
+        return genome, RewriteTrace(rule.name, path, "skipped", "spec check failed (1 repair)"), tokens
+
     child = Genome(
         files={**genome.files, path: new_src + "\n"},
         generation=genome.generation + 1,
         parent_ids=[genome.id],
         meta={**genome.meta},
     )
-    return child, RewriteTrace(rule.name, path, "applied"), _estimate_tokens(prompt + out)
+    return child, RewriteTrace(rule.name, path, "applied", detail="spec-checked"), tokens
 
 
 _OPERATORS = {

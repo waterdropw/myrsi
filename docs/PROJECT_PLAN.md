@@ -252,6 +252,63 @@ LLM 本质是**自回归的符号序列生成器**，L-系统的数学机制与 
 
 ---
 
+## 8. 多智能体集体智能借鉴规划（2026-12-28 新增，源自 arXiv 2611.32606v1）
+
+> 参考论文：**Recursive Collective Intelligence: Emergence on an Equal-Budget Ladder in Multi-Agent LLM Systems**。
+> 核心方法论：等预算阶梯（三级组织形态对比）+ Shapley 功劳分配 + 门控跨代递归。
+> 与本项目关系：我们的多分支分解树 + 孔径聚合 + 演化闭环正是其研究对象的单体化版本，可直接借鉴其度量与信用分配方法。
+
+### 8.1 论文核心结论 → 本项目印证（已发生的实验对照）
+
+| 论文结论 | 本项目实证 |
+|---|---|
+| 共享信息下 MAS 不超多数投票；只有信息不对称结构才产生增益 | M8 branching 策略轮换（主动制造兄弟信息多样性）方向正确 ✅ |
+| 冗余信息聚合无益甚至有害 | M7 孔径 summary 压缩（去冗余）方向正确 ✅ |
+| Recursion limited by headroom at the frontier | M11 code-only 实验：flash 模型单次无反馈重写策略代码合格率 0/3，全部被规格门拦下 ✅ |
+| Small steps need fresh evidence | 已实现：rewrite_code 内建规格错误反馈修复循环（失败产物带断言错误重试）✅ |
+| 门控递归跨代（每代收益过门才可传承） | M3 HOF + 逃逸门控同构，已实现 ✅ |
+
+### 8.2 M12：Shapley 分支功劳分配（最高优先级）
+
+**问题**：M5 规则权重元演化是"整代平均奖励"——多分支树中各兄弟分支对父层成功的贡献无法区分。
+
+**方案**：多分支树执行后，用 leave-one-out 近似 Shapley——逐个剔除兄弟解法重跑父层验证，
+父层成功率的变化量即该分支的边际贡献 → 归因到生成该分支的算子/策略 → 更新 M5 奖励。
+
+**交付物**：`rsi/loop/shapley_credit.py`（leave-one-out 边际贡献计算）+
+`TreeExecutor` 支持可选剔除重跑 + M5 奖励接入分支级归因。
+**验收**：多分支实验中不同策略分支获得可区分的 credit；元演化权重更新方差显著降低。
+
+### 8.3 M12 附属：组级结果标签 + 协调成本计价（低成本顺手项）
+
+1. **组级结果标签**（论文 7.3 验证：组级结果训练优于个体轮次）：飞轮轨迹 JSONL 增加
+   `root_verified` / `tree_quality` 字段——供外部 GRPO 管线使用组级 reward。
+2. **协调成本单独计价**（论文附录 E）：树执行用量报告拆分 "任务 token" 与 "协调 token"
+   （hint 注入 = 纯协调开销）——P3 验收指标更精确。
+
+### 8.4 M13：等预算阶梯评测协议
+
+把论文的 compute-matched 方法论正式化为本项目的实验协议：
+- 所有对比实验（默认 vs 演化策略 / 单链 vs 多分支 / 有无孔径）强制**等预算对照**
+  （每个体相同 token 上限与调用次数）；
+- 评测报告模板新增 "等预算声明" 与 "协调成本" 两节；
+- 借鉴其 A/A 测试思想：同预算重复运行确认指标波动幅度，避免把噪声当改进。
+
+### 8.5 边界外（明确不借鉴）
+
+- 多智能体自由组网与集群训练（需训练管线 + 与我们固定树拓扑的有意设计冲突）；
+- HiddenBench / Hanabi 等新基准（迁移成本高，HumanEval hard subset 优先）。
+
+### 8.6 对自我改进上限的认知修正（重要）
+
+论文 "recursion limited by headroom" 与本项目 M11 实验共同确立：
+**推理侧自我改进的增益上限受模型前沿能力约束**——flash 级模型改代码合格率低不是管道缺陷，
+而是 headroom 事实。应对策略按论文启示：① 小步改进必须注入新证据（修复循环已实现）；
+② 增益可以来自更便宜的行为（参数化/剪枝类小变异，M5 已自动降权高成本低收益算子）；
+③ 合格率根本性提升依赖更强模型档位或外部训练管线（边界外）。
+
+---
+
 ## 附：参考资料索引
 
 - `lobehub/awesome-rsi`（收录 MetaSkill-Evolve、Darwin Gödel Machine 等 RSI 项目）
@@ -260,6 +317,7 @@ LLM 本质是**自回归的符号序列生成器**，L-系统的数学机制与 
 - Multivac-RSI、SOAR：验证门控架构
 - Grammar-Guided Evolutionary Search、Adaptive Grammar Genetic Improvement：语法引导演化编程
 - **循环 Transformer / 混合 RSI（2026-12 调研新增）**：
+  - Recursive Collective Intelligence（arXiv 2611.32606）：等预算阶梯 + Shapley 功劳分配 + 门控跨代递归（M12/M13 规划来源）
   - Fractal basins trap latent reasoning（UT Austin）：潜空间分形吸引盆
   - Recurrent Self-Improvement: Dynamic Cross-Loop On-Policy Distillation（D-LoopOPD）：Ouro-2.6B AIME 62.08→71.67
   - Decoding Looped Transformers Better for (Almost) Free（LoopCD，Apple）：深浅循环对比解码

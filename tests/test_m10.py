@@ -5,7 +5,7 @@ from __future__ import annotations
 from test_loop import SEED_FILES, TASKS, EvolutionFakeProvider
 
 from rsi.core.budget import IterationBudget
-from rsi.core.genome import Genome
+from rsi.core.genome import Fitness, Genome
 from rsi.decompose.context import (
     AperturePolicy,
     default_build_hint,
@@ -153,3 +153,32 @@ def test_dual_plugins_end_to_end() -> None:
     f = gate.evaluate(genome, TASKS, budget=IterationBudget(max_iters=50))
     # 双插件全通过：l3 = compress 质量分（hint 无分不拉低）
     assert 0.0 < f.l3_audit < 1.0
+
+
+# ---------- M11：HOF 质量 tiebreak ----------
+
+
+def test_hof_tiebreak_prefers_higher_l3() -> None:
+    from rsi.loop.hall_of_fame import HallOfFame
+
+    hof = HallOfFame()
+    base = Fitness(l0_static=1.0, l1_unit=1.0, l2_regression=1.0, l3_audit=0.838, escape_iters=2)
+    better = Fitness(l0_static=1.0, l1_unit=1.0, l2_regression=1.0, l3_audit=0.868, escape_iters=2)
+    g1 = Genome(files={"AGENT_PROMPT.md": "a"})
+    g2 = Genome(files={"AGENT_PROMPT.md": "b"})
+    assert hof.update(g1, base, generation=0)
+    lower = Fitness(l0_static=1.0, l1_unit=1.0, l2_regression=1.0, l3_audit=0.5, escape_iters=2)
+    assert not hof.update(g2, lower, 1)  # 同 total 低质量不替换
+    assert hof.update(g2, better, 1)  # 同 total 高质量替换
+    assert hof.entry.fitness.l3_audit == 0.868
+
+
+def test_hof_strictly_better_still_wins() -> None:
+    from rsi.loop.hall_of_fame import HallOfFame
+
+    hof = HallOfFame()
+    base = Fitness(l2_regression=1.0, l3_audit=0.99, escape_iters=1)
+    hof.update(Genome(files={"AGENT_PROMPT.md": "a"}), base, 0)
+    # total 明显更高但 l3 略低 → 严格更优仍替换（不回退语义不变）
+    strong = Fitness(l1_unit=1.0, l2_regression=1.0, l3_audit=0.8, escape_iters=1)
+    assert hof.update(Genome(files={"AGENT_PROMPT.md": "b"}), strong, 1)
