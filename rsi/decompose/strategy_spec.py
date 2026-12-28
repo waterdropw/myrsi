@@ -48,6 +48,140 @@ def build_spec_script(strategy_src: str) -> str:
     )
 
 
+# ---------- M10：策略质量基准（frozen，与规格一起沙盒内评分） ----------
+
+# 每组 = (长解法源码, 必须保留的关键行片段列表)
+_QUALITY_BENCH: list[tuple[str, tuple[str, ...]]] = [
+    (
+        "def solve(nums, k):\n"
+        + "\n".join(f"    # 阶段 {i}：state_{i} = state_{i-1} + {i}" for i in range(1, 30))
+        + "\n    tmp = [x * 2 for x in nums]"
+        + "\n    return sum(tmp) % k",
+        ("def solve", "return"),
+    ),
+    (
+        "def helper(items, limit):\n"
+        + "\n".join(f"    if len(items) > {i}: items = items[:-1]" for i in range(1, 20))
+        + "\n    result = sorted(items)"
+        + "\n    return result[:limit]",
+        ("def helper", "return"),
+    ),
+    (
+        "class Pipeline:\n"
+        "    def __init__(self, steps):\n"
+        + "\n".join(f"        self._cache_{i} = None" for i in range(1, 15))
+        + "\n    def run(self, x):\n"
+        "        for step in self.steps:\n"
+        "            x = step(x)\n"
+        "        return x",
+        ("class Pipeline", "def run", "return x"),
+    ),
+]
+
+
+def build_quality_script(strategy_src: str) -> str:
+    """规格断言 + 质量评分一体：断言失败 → 无 SCORE 输出（视为不合格）。
+
+    评分公式（每组样本）：score = 0.7 × 关键行保留率 + 0.3 × 压缩度(1 - 长度比)
+    输出行 SCORE:<0~1 浮点>。
+    """
+    bench_lit = repr(_QUALITY_BENCH)
+    return (
+        build_spec_script(strategy_src).rstrip()
+        + "\n\n\n# --- frozen quality bench（M10 适应度信号） ---\n"
+        + f"_BENCH = {bench_lit}\n"
+        + "_total = 0.0\n"
+        + "for _src, _keeps in _BENCH:\n"
+        + "    _out = _fn(_src, max_chars=200)\n"
+        + "    _keep = sum(1 for k in _keeps if k in _out) / len(_keeps)\n"
+        + "    _ratio = len(_out) / max(1, len(_src))\n"
+        + "    _compact = max(0.0, 1.0 - _ratio)\n"
+        + "    _total += 0.7 * _keep + 0.3 * _compact\n"
+        + "print('SCORE:%.4f' % (_total / len(_BENCH)))\n"
+    )
+
+
+def parse_quality_score(stdout: str) -> float | None:
+    """从沙盒输出解析 SCORE 行；规格失败（无 SCORE）返回 None。"""
+    for line in stdout.splitlines():
+        if line.startswith("SCORE:"):
+            try:
+                value = float(line.split(":", 1)[1])
+            except ValueError:
+                return None
+            return max(0.0, min(1.0, value))
+    return None
+
+
+# ---------- M10c：第二策略插件（兄弟解法聚合提示） ----------
+
+DEFAULT_HINT_STRATEGY_SRC = (
+    '"""聚合提示策略插件（可被演化重写）。"""\n'
+    "\n"
+    "\n"
+    "def build_hint(solutions, max_chars=600):\n"
+    '    """把兄弟解法聚合为注入父层的提示文本。"""\n'
+    "    if not solutions:\n"
+    '        return ""\n'
+    "    parts = []\n"
+    "    for i, s in enumerate(solutions):\n"
+    "        parts.append(\n"
+    '            "参考子任务 " + str(i + 1) + " 的实现：" + chr(10)\n'
+    '            + "```python" + chr(10) + s + chr(10) + "```"\n'
+    "        )\n"
+    "    out = chr(10) * 2 + chr(10).join(parts)\n"
+    "    if len(out) > max_chars:\n"
+    "        out = out[:max_chars]\n"
+    "    return out\n"
+)
+
+_HINT_ENTRY = "build_hint"
+
+
+def build_hint_spec_script(strategy_src: str) -> str:
+    """decompose_hint 策略的 frozen 规格自检脚本（合规性，不做质量分）。"""
+    sol_lit = repr(["def a():\n    return 1", "def b():\n    return 2"])
+    return (
+        strategy_src.rstrip()
+        + "\n\n\n# --- frozen spec tests（不可触碰） ---\n"
+        + "_fn = build_hint\n"
+        + "assert callable(_fn), 'build_hint 必须可调用'\n"
+        + f"_out = _fn({sol_lit}, max_chars=600)\n"
+        + "assert isinstance(_out, str), '输出必须是字符串'\n"
+        + "assert 'def a' in _out and 'def b' in _out, '必须保留兄弟签名'\n"
+        + "_short = _fn([], max_chars=600)\n"
+        + "assert _short == '', '空输入返回空串'\n"
+        + "_small = _fn(['def a():' + chr(10) + '    return 1'], max_chars=20)\n"
+        + "assert len(_small) <= 40, '超预算输出必须截断'\n"
+        + "for _bad in (None, 123, ['def x():', None]):\n"
+        + "    try:\n"
+        + "        _fn(_bad, max_chars=100)\n"
+        + "    except Exception:\n"
+        + "        pass\n"
+        + "print('ALL_PASS')\n"
+    )
+
+
+def strategy_entry(path: str) -> str | None:
+    """按策略文件名路由期望入口函数（未知名返回 None → 仅做 compile 检查）。"""
+    name = path.rsplit("/", 1)[-1]
+    if name == "compress.py":
+        return "compress_solution"
+    if name == "decompose_hint.py":
+        return _HINT_ENTRY
+    return None
+
+
+def build_strategy_check_script(path: str, strategy_src: str) -> str:
+    """L2.5 总入口：按文件名路由到对应规格/评分脚本；未知名仅做 compile。"""
+    entry = strategy_entry(path)
+    if entry == "compress_solution":
+        return build_quality_script(strategy_src)
+    if entry == _HINT_ENTRY:
+        return build_hint_spec_script(strategy_src)
+    return "import ast\nast.parse(" + repr(strategy_src) + ")\nprint('ALL_PASS')\n"
+
+
 DEFAULT_STRATEGY_SRC = (
     '"""压缩策略插件（可被演化重写，接口契约见 rsi/decompose/strategy_spec.py）。"""\n'
     "\n"

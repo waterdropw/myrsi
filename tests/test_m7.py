@@ -95,8 +95,9 @@ def test_policy_downgrades_to_summary_when_overflow() -> None:
     policy = AperturePolicy(summary_max_chars=120, prompt_max_chars=500)
     prompt, aperture, _truncated = policy.build_prompt(0, "父任务：" + "描述" * 50, [big_solution])
     assert aperture == "summary"
-    assert "实现骨架" in prompt  # 粗孔径标记
+    assert "def solve" in prompt  # 签名经压缩策略保留
     assert "x_50" not in prompt  # 细节被滤除
+    assert len(prompt) <= 500 + 50  # 长度受控
 
 
 # ---------- 子层解法卫生检查 ----------

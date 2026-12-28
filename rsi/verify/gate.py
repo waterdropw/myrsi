@@ -178,16 +178,22 @@ class VerificationGate:
             if l2_score < floor:
                 report.l2_regression_fail = True  # 回归失败不短路，交由选择压力淘汰
 
-        # L2.5：策略规格自检（M9 代码级演化验证靶；沙盒内跑 frozen spec）
-        strategy_ok = self.l25_strategy_check(genome, report, budget)
+        # L2.5：策略规格自检 + 质量评分（M10 质量直接进适应度）
+        strategy_ok, strategy_quality = self.l25_strategy_check(genome, report, budget)
 
         # L3：审计（L2.5 失败计入行为不合规）
         audit_pass = self.l3_audit(genome, parent, report) and strategy_ok
+        if not audit_pass:
+            l3_value: float = 0.0
+        elif strategy_quality is not None:
+            l3_value = strategy_quality  # 有策略插件：行为合规分 = 演化质量分
+        else:
+            l3_value = 1.0
         fitness = Fitness(
             l0_static=1.0,
             l1_unit=smoke_score,
             l2_regression=l2_score,
-            l3_audit=1.0 if audit_pass else 0.0,
+            l3_audit=l3_value,
             escape_iters=report.local_iters,
             cost_tokens=report.cost_tokens,
             complexity_penalty=report.complexity_penalty,
@@ -197,24 +203,27 @@ class VerificationGate:
 
     def l25_strategy_check(
         self, genome: Genome, report: GateReport, budget: IterationBudget | None = None
-    ) -> bool:
-        """L2.5：STRATEGIES/*.py 策略插件规格自检（frozen spec 在沙盒内运行）。
+    ) -> tuple[bool, float | None]:
+        """L2.5：策略插件规格自检 + 质量评分（frozen spec 在沙盒内运行，M10）。
 
-        无策略文件的个体直接通过；有插件则每个文件都要通过规格自检，
-        失败计入 task_details（stage=l25）。
+        返回 (是否合规, 质量分)。无策略文件 → (True, None)；
+        compress.py 输出质量分（0~1，进 l3_audit 适应度）；
+        decompose_hint.py 只做合规；未知名仅 compile。
         """
         strategy_paths = [
             p for p in sorted(genome.files) if p.startswith("STRATEGIES/") and p.endswith(".py")
         ]
         if not strategy_paths:
-            return True
-        from rsi.decompose.strategy_spec import build_spec_script
+            return True, None
+        from rsi.decompose.strategy_spec import build_strategy_check_script, parse_quality_score
 
         all_ok = True
+        quality: float | None = None
         for path in strategy_paths:
-            script = build_spec_script(genome.files[path])
+            script = build_strategy_check_script(path, genome.files[path])
             result = run_script(script, timeout=30)
-            passed = result.exit_code == 0 and "ALL_PASS" in result.stdout
+            score = parse_quality_score(result.stdout)
+            passed = result.exit_code == 0 and ("ALL_PASS" in result.stdout) and score is not False
             if budget is not None:
                 budget.charge(tokens=max(1, len(script) // 3), iters=1)
             report.task_details.append(
@@ -222,11 +231,14 @@ class VerificationGate:
                     "task_id": path,
                     "stage": "l25",
                     "passed": passed,
+                    "quality": score,
                     "detail": (result.stderr.strip().splitlines()[-1][:200] if result.stderr.strip() else ""),
                 }
             )
             all_ok = all_ok and passed
-        return all_ok
+            if score is not None:
+                quality = score if quality is None else min(quality, score)
+        return all_ok, quality
 
     def _complexity_penalty(self, genome: Genome, baseline_chars: int | None) -> float:
         """文法复杂度惩罚：总字符量相对基线的膨胀，线性计罚、封顶 0.15。

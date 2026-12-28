@@ -47,7 +47,8 @@ def test_spec_script_fails_exploding_strategy() -> None:
 def test_gate_l25_passes_good_strategy() -> None:
     gate = VerificationGate(HarnessRunner(EvolutionFakeProvider()))
     f = gate.evaluate(genome_with_strategy(GOOD_STRATEGY), TASKS, budget=IterationBudget(max_iters=50))
-    assert f.l3_audit == 1.0  # L2.5 通过 → 行为合规
+    # M10：有策略插件 → l3_audit = 连续质量分（而非 1.0）
+    assert 0.0 < f.l3_audit < 1.0
 
 
 def test_gate_l25_fails_bad_strategy() -> None:
@@ -171,10 +172,10 @@ def test_evolved_strategy_end_to_end() -> None:
     # 1) 沙盒规格门
     result = run_script(build_spec_script(evolved), timeout=30)
     assert result.exit_code == 0 and "ALL_PASS" in result.stdout
-    # 2) 门验证（l3=1）
+    # 2) 门验证（l3 = 连续质量分，M10 语义）
     gate = VerificationGate(HarnessRunner(EvolutionFakeProvider()))
     f = gate.evaluate(genome_with_strategy(evolved), TASKS, budget=IterationBudget(max_iters=50))
-    assert f.l3_audit == 1.0
+    assert 0.0 < f.l3_audit < 1.0
     # 3) 运行时加载并生效（压缩风格为演化版）
     fn = load_compress_strategy(genome_with_strategy(evolved))
     long_solution = "def f(x):\n" + "\n".join(f"    y{i} = {i}" for i in range(50)) + "\n    return x"

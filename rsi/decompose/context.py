@@ -97,11 +97,13 @@ class AperturePolicy:
         summary_max_chars: int = 400,
         prompt_max_chars: int = 8000,
         strategy_fn=None,
+        hint_fn=None,
     ):
         self.summary_max_chars = summary_max_chars
         self.prompt_max_chars = prompt_max_chars
-        # 可插拔压缩策略（M9）：演化产物经 L2.5 自检后注入；None 用内置默认
+        # 可插拔策略（M9/M10）：演化产物经 L2.5 自检后注入；None 用内置默认
         self._strategy = strategy_fn or compress_solution
+        self._hint_fn = hint_fn or default_build_hint
 
     def build_prompt(
         self, level: int, task_prompt: str, child_solutions: list[str]
@@ -126,10 +128,10 @@ class AperturePolicy:
         if not truncated_full:
             return full_prompt, "full", False
 
-        # 降级：粗孔径——子层解法只保留骨架
-        hint_summary = "\n\n".join(
-            f"参考子任务 {i + 1} 的实现骨架：\n```python\n{self._strategy(s, self.summary_max_chars)}\n```"
-            for i, s in enumerate(child_solutions)
+        # 降级：粗孔径——子层解法只保留骨架（聚合提示由可演化策略生成）
+        hint_summary = self._hint_fn(
+            [self._strategy(s, self.summary_max_chars) for s in child_solutions],
+            self.prompt_max_chars,
         )
         prompt, truncated = fit_budget(task_prompt, "\n\n" + hint_summary, self.prompt_max_chars)
         return prompt, "summary", truncated
@@ -157,21 +159,42 @@ def sanitize_child_solution(solution: str) -> str | None:
     return None
 
 
+def default_build_hint(solutions: list[str], max_chars: int = 600) -> str:
+    """默认聚合提示：全文包装（孔径 full 语义下的子层提示构造）。"""
+    if not solutions:
+        return ""
+    parts = [
+        f"参考子任务 {i + 1} 的实现：\n```python\n{s}\n```"
+        for i, s in enumerate(solutions)
+    ]
+    out = "\n\n" + "\n\n".join(parts)
+    return out[:max_chars] if len(out) > max_chars else out
+
+
 def load_compress_strategy(genome: Genome | None):
     """从 Genome 加载演化出的压缩策略插件（M9 代码级自我演化的运行时入口）。
 
     安全降级：无插件 / 语法非法 / 接口不符 → 回退内置默认实现。
     行为质量由 gate L2.5（沙盒规格自检）在入库前把关。
     """
+    return _load_strategy_fn(genome, "STRATEGIES/compress.py", "compress_solution", compress_solution)
+
+
+def load_hint_strategy(genome: Genome | None):
+    """加载演化出的聚合提示策略插件（M10c），缺失/非法回退默认。"""
+    return _load_strategy_fn(genome, "STRATEGIES/decompose_hint.py", "build_hint", default_build_hint)
+
+
+def _load_strategy_fn(genome: Genome | None, path: str, entry: str, fallback):
     if genome is None:
-        return compress_solution
-    src = genome.files.get("STRATEGIES/compress.py", "").strip()
+        return fallback
+    src = genome.files.get(path, "").strip()
     if not src:
-        return compress_solution
+        return fallback
     try:
         namespace: dict = {}
-        exec(compile(src, "STRATEGIES/compress.py", "exec"), namespace)  # noqa: S102
-        fn = namespace.get("compress_solution")
-        return fn if callable(fn) else compress_solution
+        exec(compile(src, path, "exec"), namespace)  # noqa: S102
+        fn = namespace.get(entry)
+        return fn if callable(fn) else fallback
     except Exception:  # noqa: BLE001  任何加载失败都安全回退
-        return compress_solution
+        return fallback

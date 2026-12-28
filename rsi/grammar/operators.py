@@ -274,14 +274,17 @@ def op_rewrite_code(genome: Genome, provider: MutatorProvider, rng: random.Rando
     new_src = extract_code_block(out) if "```" in out else out.strip()
     if not new_src or new_src == content:
         return genome, RewriteTrace(rule.name, path, "skipped", "no change"), _estimate_tokens(prompt)
-    # 基本卫生：必须能 compile 且仍定义入口函数（进一步规格验证由 L2.5 沙盒把关）
+    # 基本卫生：必须能 compile 且定义对应入口（进一步规格验证由 L2.5 沙盒把关）
+    from rsi.decompose.strategy_spec import strategy_entry
+
     try:
         compile(new_src, path, "exec")
     except SyntaxError as exc:
         return genome, RewriteTrace(rule.name, path, "skipped", f"syntax error: {exc.msg}"), \
             _estimate_tokens(prompt)
-    if "def compress_solution" not in new_src:
-        return genome, RewriteTrace(rule.name, path, "skipped", "entry fn missing"), \
+    entry = strategy_entry(path)
+    if entry and f"def {entry}" not in new_src:
+        return genome, RewriteTrace(rule.name, path, "skipped", f"entry fn missing: {entry}"), \
             _estimate_tokens(prompt)
     child = Genome(
         files={**genome.files, path: new_src + "\n"},

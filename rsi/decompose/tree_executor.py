@@ -59,10 +59,13 @@ class TreeExecutor:
         self._genome = genome
         self._budget = budget
         if policy is None:
-            # M9：默认注入 genome 携带的演化策略插件（缺失/非法回退内置默认）
-            from rsi.decompose.context import load_compress_strategy
+            # M9/M10：默认注入 genome 携带的演化策略插件（缺失/非法回退内置默认）
+            from rsi.decompose.context import load_compress_strategy, load_hint_strategy
 
-            policy = AperturePolicy(strategy_fn=load_compress_strategy(genome))
+            policy = AperturePolicy(
+                strategy_fn=load_compress_strategy(genome),
+                hint_fn=load_hint_strategy(genome),
+            )
         self._policy = policy
 
     def execute(self, tree: LadderTree) -> tuple[LadderTree, ExecutionReport]:
