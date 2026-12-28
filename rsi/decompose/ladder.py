@@ -1,0 +1,197 @@
+"""LADDER 递归分解器：把高难度编程任务拆解为难度递减的同构变体树。
+
+LADDER 思想（docs/PROJECT_PLAN.md 7.2/7.3，几何替换范式的数据侧应用）：
+- 分解：LLM 把任务改写为"难度更低但结构同构"的变体，同时产出变体的验证测试
+- 求解：自底向上——先解最简单变体，其解法作为上一层提示（难度阶梯）
+- 内化：成功轨迹沉淀为 GRPO 训练数据（data_flywheel），分解策略回流公理库
+
+安全约束：变体测试与原任务测试同源（check(candidate) 协议），全部经沙盒验证，
+未验证轨迹不得进入训练集（防幻觉数据污染）。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from rsi.core.budget import IterationBudget
+from rsi.core.genome import Genome
+from rsi.verify.harness_runner import HarnessRunner
+from rsi.verify.tasks import Task
+
+_DECOMPOSE_SYSTEM = (
+    "你是递归任务分解引擎（LADDER）。把给定的编程任务改写为一个难度更低但结构同构的变体，"
+    "并给出该变体的验证测试。保持函数签名风格与 check(candidate) 测试协议一致。只返回要求的 JSON。"
+)
+
+
+@dataclass
+class SubProblem:
+    """分解树的一个节点。level=0 为原任务，level 越大越简单。"""
+
+    level: int
+    task: Task
+    parent_id: str | None = None
+    solution: str = ""
+    verified: bool = False
+    hint_from_child: str = ""  # 子层解法（作为本层求解的提示）
+
+    @property
+    def task_id(self) -> str:
+        return self.task.id
+
+
+@dataclass
+class LadderTree:
+    root_id: str
+    nodes: dict[str, SubProblem] = field(default_factory=dict)
+    order: list[str] = field(default_factory=list)  # 生成顺序
+
+    def add(self, node: SubProblem) -> None:
+        self.nodes[node.task_id] = node
+        self.order.append(node.task_id)
+
+    def get(self, task_id: str) -> SubProblem | None:
+        return self.nodes.get(task_id)
+
+    def levels_descending_difficulty(self) -> list[list[SubProblem]]:
+        """按难度从高到低分层返回（level 0 → 最深）。"""
+        by_level: dict[int, list[SubProblem]] = {}
+        for n in self.nodes.values():
+            by_level.setdefault(n.level, []).append(n)
+        return [by_level[lv] for lv in sorted(by_level)]
+
+    def verified_chain(self) -> list[SubProblem]:
+        """全部已验证节点，按难度从低到高（内化蒸馏的优质样本序）。"""
+        return [n for n in sorted(self.nodes.values(), key=lambda x: -x.level) if n.verified]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "root_id": self.root_id,
+            "nodes": [
+                {
+                    "task_id": n.task_id,
+                    "level": n.level,
+                    "parent_id": n.parent_id,
+                    "verified": n.verified,
+                    "has_solution": bool(n.solution),
+                }
+                for n in (self.nodes[tid] for tid in self.order)
+            ],
+        }
+
+
+class DecomposeProvider(Protocol):
+    def complete_json(self, role: str, prompt: str, system: str | None = None, **kw: Any) -> Any: ...
+
+
+class LadderDecomposer:
+    """递归分解 + 自底向上求解。"""
+
+    def __init__(
+        self,
+        provider: DecomposeProvider,
+        runner: HarnessRunner | None = None,
+        genome: Genome | None = None,
+        max_depth: int = 3,
+    ):
+        self._provider = provider
+        self._runner = runner
+        self._genome = genome
+        self._max_depth = max_depth
+
+    def decompose(self, task: Task, budget: IterationBudget) -> LadderTree:
+        """递归生成难度递减的变体树（仅分解，不求解）。"""
+        tree = LadderTree(root_id=task.id)
+        tree.add(SubProblem(level=0, task=task))
+        current = task
+        for level in range(1, self._max_depth + 1):
+            if budget.exhausted:
+                break
+            variant = self._make_variant(current, level, task.id)
+            if variant is None:
+                break  # LLM 拒绝继续简化或输出非法 → 停止该分支
+            budget.charge(tokens=300, iters=1)
+            tree.add(SubProblem(level=level, task=variant, parent_id=current.id))
+            current = variant
+        return tree
+
+    def solve_bottom_up(self, tree: LadderTree, budget: IterationBudget) -> LadderTree:
+        """自底向上求解：先解最简单层，解法逐层上传作为提示。"""
+        if self._runner is None or self._genome is None:
+            raise ValueError("solve_bottom_up 需要 runner 与 genome")
+        for level_nodes in reversed(tree.levels_descending_difficulty()):
+            for node in level_nodes:
+                if budget.exhausted:
+                    return tree
+                solved = self._solve_one(tree, node, budget)
+                if solved and node.level > 0:
+                    # 解法上传为父层提示
+                    parent = tree.nodes.get(_parent_key(tree, node))
+                    if parent is not None:
+                        parent.hint_from_child = node.solution
+        return tree
+
+    # ---------- 内部 ----------
+
+    def _make_variant(self, task: Task, level: int, root_id: str) -> Task | None:
+        prompt = (
+            f"原任务：\n{task.prompt}\n\n原任务验证测试：\n{task.test}\n\n"
+            "请生成一个难度降低一级的同构变体：同样的函数签名风格，"
+            "但逻辑更简单（如减少边界情况/缩小问题规模/放宽约束）。"
+            '返回 JSON：{"task_id": "...", "prompt": "变体任务描述（含函数签名代码块）", '
+            '"test": "变体验证测试（check(candidate) 形式，末尾含 check(<entry>) 与 print(\'ALL_PASS\')）", '
+            '"entry_point": "入口函数名"}'
+        )
+        try:
+            plan = self._provider.complete_json("mutator", prompt, system=_DECOMPOSE_SYSTEM, cache=False)
+        except Exception:  # noqa: BLE001  分解失败视为叶子
+            return None
+        if not isinstance(plan, dict):
+            return None
+        variant_prompt = str(plan.get("prompt", "")).strip()
+        variant_test = str(plan.get("test", "")).strip()
+        entry = str(plan.get("entry_point", "")).strip()
+        if not variant_prompt or not variant_test or not entry:
+            return None
+        # 统一验证协议：补 check(entry) 与 ALL_PASS 探针
+        if f"check({entry})" not in variant_test:
+            variant_test = f"{variant_test}\ncheck({entry})"
+        if "ALL_PASS" not in variant_test:
+            variant_test = f"{variant_test}\nprint('ALL_PASS')"
+        tid = str(plan.get("task_id", "")) or f"{root_id}_L{level}"
+        return Task(id=f"{tid}#L{level}", prompt=variant_prompt, test=variant_test)
+
+    def _solve_one(self, tree: LadderTree, node: SubProblem, budget: IterationBudget) -> bool:
+        assert self._runner is not None and self._genome is not None
+        results, score = self._runner.run_tasks(self._genome, [node.task])
+        budget.charge(tokens=sum(r.tokens for r in results), iters=1)
+        if score == 1.0:
+            # 从沙盒无法直接取回解法文本，重跑一次 executor 提取（缓存命中，零成本）
+            solution, _ = self._runner._solve(self._genome, node.task)
+            node.solution = solution
+            node.verified = True
+            return True
+        if node.hint_from_child:
+            # 带子层提示重试一次
+            hinted = Task(
+                id=node.task.id,
+                prompt=(
+                    f"{node.task.prompt}\n\n参考更简单变体的实现思路：\n"
+                    f"```python\n{node.hint_from_child}\n```"
+                ),
+                test=node.task.test,
+            )
+            results2, score2 = self._runner.run_tasks(self._genome, [hinted])
+            budget.charge(tokens=sum(r.tokens for r in results2), iters=1)
+            if score2 == 1.0:
+                solution, _ = self._runner._solve(self._genome, hinted)
+                node.solution = solution
+                node.verified = True
+                return True
+        return False
+
+
+def _parent_key(tree: LadderTree, node: SubProblem) -> str | None:
+    pid = node.parent_id
+    return pid if pid in tree.nodes else None

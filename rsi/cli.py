@@ -20,6 +20,8 @@ from pathlib import Path
 from rsi.core.axiom_store import AxiomStore
 from rsi.core.budget import IterationBudget
 from rsi.core.genome import Genome
+from rsi.decompose.data_flywheel import TrajectoryCollector, distill_skill_text
+from rsi.decompose.ladder import LadderDecomposer
 from rsi.grammar.rewrite_engine import RewriteEngine
 from rsi.llm.provider import LLMProvider, load_config
 from rsi.loop.hall_of_fame import HallOfFame
@@ -221,6 +223,57 @@ def cmd_evolve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_decompose(args: argparse.Namespace) -> int:
+    """M6：LADDER 递归分解 + 自底向上求解 + 轨迹蒸馏（可选 Skill 回流）。"""
+    store = AxiomStore(Path("axioms/.rsi-store"))
+    genome_ids = store.list_ids()
+    if not genome_ids:
+        print("错误: 公理库为空，请先执行 rsi seed", file=sys.stderr)
+        return 1
+    genome = store.load(args.genome or genome_ids[-1])
+    cfg = load_config()
+    provider = LLMProvider(cfg)
+    runner = HarnessRunner(provider)
+
+    task = load_humaneval_tasks(limit=1, offset=args.humaneval_id)[0]
+    budget = IterationBudget(
+        max_iters=args.depth * 6 + 20, max_tokens=args.max_tokens, timeout_seconds=1800
+    )
+    decomposer = LadderDecomposer(provider, runner=runner, genome=genome, max_depth=args.depth)
+
+    print(f"分解 HumanEval/{args.humaneval_id}（depth={args.depth}, solve={args.solve}）")
+    tree = decomposer.decompose(task, budget)
+    if args.solve:
+        tree = decomposer.solve_bottom_up(tree, budget)
+
+    print("\n== 分解树（自上而下：原任务 → 简单变体）==")
+    for level_nodes in tree.levels_descending_difficulty():
+        for n in level_nodes:
+            mark = "✅" if n.verified else ("·" if n.solution else " ")
+            head = n.task.prompt.strip().splitlines()[0][:70] if n.task.prompt.strip() else n.task_id
+            print(f"  L{n.level} [{mark}] {n.task_id}: {head}")
+
+    collector = TrajectoryCollector()
+    written = collector.add_from_tree(tree, genome_id=genome.id, root_task_id=task.id)
+    traj_path = collector.latest_path
+    print(f"\n== 数据飞轮 ==\n  已验证轨迹入库: {written} 条 → {traj_path}")
+
+    if args.distill:
+        skill = distill_skill_text(tree, task.id)
+        skill_file = next((p for p in sorted(genome.files) if p.startswith("SKILLS/")), None)
+        if skill_file is None:
+            print("错误: 公理无 SKILLS/ 文件，无法回流", file=sys.stderr)
+            return 1
+        new_files = {
+            **genome.files,
+            skill_file: genome.files[skill_file].rstrip() + "\n\n" + skill,
+        }
+        distilled = Genome(files=new_files, generation=genome.generation + 1, meta={"source": "distill"})
+        lineage = store.save(distilled, message=f"distill ladder {task.id} nodes={len(tree.verified_chain())}")
+        print(f"  Skill 已回流公理库: commit={lineage[:8]}（+{len(skill)} 字符 → {skill_file}）")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="rsi", description="LLM RSI 演化闭环")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -248,6 +301,13 @@ def main(argv: list[str] | None = None) -> int:
     evo_p.add_argument("--splice", action="store_true", help="启用 splice 交叉")
     evo_p.add_argument("--inner-repair", action="store_true", help="启用 InnerLoop 自修复")
     evo_p.add_argument("--retries", type=int, default=2, help="自修复最大重试次数")
+    decomp_p = sub.add_parser("decompose", help="LADDER 递归分解 + 数据飞轮（M6）")
+    decomp_p.add_argument("--humaneval-id", type=int, required=True, help="HumanEval 绝对题号")
+    decomp_p.add_argument("--depth", type=int, default=3, help="分解层数（含原任务共 depth+1 层）")
+    decomp_p.add_argument("--solve", action="store_true", help="自底向上求解各层变体")
+    decomp_p.add_argument("--distill", action="store_true", help="分解策略回流公理库")
+    decomp_p.add_argument("--genome", help="用于求解的 Genome id（默认取最新）")
+    decomp_p.add_argument("--max-tokens", type=int, default=100_000, help="token 预算")
     args = parser.parse_args(argv)
 
     handlers = {
@@ -256,6 +316,7 @@ def main(argv: list[str] | None = None) -> int:
         "seed": cmd_seed,
         "evaluate": cmd_evaluate,
         "evolve": cmd_evolve,
+        "decompose": cmd_decompose,
     }
     return handlers[args.command](args)
 

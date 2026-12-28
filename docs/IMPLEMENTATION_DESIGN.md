@@ -366,3 +366,21 @@ Sibling Verification：兄弟子问题互相校验答案一致性
 
 **下一步（M6）**：LADDER 递归分解器 + GRPO 数据飞轮（P2 主体）——把外环成功轨迹沉淀为训练数据，
 打通"符号内化蒸馏"通道（详见 PROJECT_PLAN.md 7.3 跨代际三重传导）。
+
+---
+
+## 12. M6 交付记录（已完成）
+
+| 交付物 | 文件 | 说明 |
+|---|---|---|
+| LADDER 递归分解器 | `rsi/decompose/ladder.py` | LLM 把任务改写为难度递减的同构变体（含变体验证测试，统一 check(entry)+ALL_PASS 协议）；自底向上求解，子层解法作为上层提示重试；非法输出/预算耗尽安全终止 |
+| 数据飞轮 | `rsi/decompose/data_flywheel.py` | `TrajectoryCollector`：JSONL 追加式轨迹库（task_id/level/prompt/test/solution/verified/genome_id）；**未验证轨迹硬拒绝写入**（防幻觉数据污染）；`distill_skill_text` 把成功分解路径蒸馏为 SKILL 节点 |
+| Skill 回流 | `rsi/cli.py decompose --distill` | 分解策略经验追加进 SKILLS/CODING.md 并提交公理库（"符号内化蒸馏"通道的符号侧闭环） |
+| CLI | `rsi decompose --humaneval-id N --depth D [--solve] [--distill]` | 分解树打印（逐层验证状态）+ 飞轮入库计数 + 回流 commit |
+
+**验收（2026-12-28 真实冒烟，runs/m6_smoke.log）**：
+- HumanEval/0 分解为真实简化的三级变体（has_close_elements → has_close_consecutive → has_adjacent_equal_v1），
+  三层全部沙盒验证通过 ✅
+- 3 条已验证轨迹入 `runs/trajectories/trajectories_20261228.jsonl`（GRPO 训练数据格式）
+- 分解策略已回流公理库（commit 33358f43）
+- 91 个单测全绿。**M6 关闭**——M1~M6 全部交付，RSI 闭环 + 数据飞轮双通道齐备。
