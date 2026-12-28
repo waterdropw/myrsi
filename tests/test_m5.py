@@ -70,8 +70,8 @@ def test_evolver_summary_shape() -> None:
 def test_engine_set_weights_changes_distribution() -> None:
     provider = EvolutionFakeProvider()
     engine = RewriteEngine(provider, rng=random.Random(3))
-    # 全部权重压到 mutate → 抽取必然全是 mutate
-    engine.set_weights({"mutate": 100.0, "expand": 0.01, "prune": 0.01, "parameterize": 0.01})
+    # 全部规则权重压到 mutate（M9 后规则池含 rewrite_code，需一并覆盖）→ 抽取必然全是 mutate
+    engine.set_weights({name: (100.0 if name == "mutate" else 0.01) for name in engine.rule_names})
     picks = [engine._pick_rule().name for _ in range(200)]
     assert all(p == "mutate" for p in picks)
     assert engine.current_weights()["mutate"] == 100.0

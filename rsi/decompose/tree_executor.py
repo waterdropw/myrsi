@@ -58,7 +58,12 @@ class TreeExecutor:
         self._runner = runner
         self._genome = genome
         self._budget = budget
-        self._policy = policy or AperturePolicy()
+        if policy is None:
+            # M9：默认注入 genome 携带的演化策略插件（缺失/非法回退内置默认）
+            from rsi.decompose.context import load_compress_strategy
+
+            policy = AperturePolicy(strategy_fn=load_compress_strategy(genome))
+        self._policy = policy
 
     def execute(self, tree: LadderTree) -> tuple[LadderTree, ExecutionReport]:
         """执行整棵树（原地更新节点验证状态与解法），返回 (tree, report)。"""

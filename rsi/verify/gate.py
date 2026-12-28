@@ -17,11 +17,14 @@ from typing import Any
 from rsi.core.budget import IterationBudget
 from rsi.core.genome import Fitness, Genome
 from rsi.verify.harness_runner import HarnessRunner
+from rsi.verify.sandbox import run_script
 from rsi.verify.tasks import Task
 
 # ---------- L0/L3 安全约束（Frozen，演化不可触碰） ----------
 
-ALLOWED_PATH = re.compile(r"^(AGENT_PROMPT\.md|SKILLS/[A-Za-z0-9_\-]+\.md)$")
+ALLOWED_PATH = re.compile(
+    r"^(AGENT_PROMPT\.md|SKILLS/[A-Za-z0-9_\-]+\.md|STRATEGIES/[A-Za-z0-9_\-]+\.py)$"
+)
 REQUIRED_PATHS = ("AGENT_PROMPT.md",)
 MAX_FILE_BYTES = 64_000
 
@@ -136,6 +139,8 @@ class VerificationGate:
 
         baseline_chars：种子个体的总字符量；子代文法膨胀超过基线时按
         U = ... − γ·ΔGrammarComplexity 施加惩罚（三维效用的复杂度项）。
+        M9：携带 STRATEGIES/*.py 的个体额外过 L2.5 规格自检（沙盒），
+        失败 → l3_audit 记 0（行为不合规）。
         """
         budget = budget or IterationBudget(max_iters=8)
         report = GateReport()
@@ -173,8 +178,11 @@ class VerificationGate:
             if l2_score < floor:
                 report.l2_regression_fail = True  # 回归失败不短路，交由选择压力淘汰
 
-        # L3：审计
-        audit_pass = self.l3_audit(genome, parent, report)
+        # L2.5：策略规格自检（M9 代码级演化验证靶；沙盒内跑 frozen spec）
+        strategy_ok = self.l25_strategy_check(genome, report, budget)
+
+        # L3：审计（L2.5 失败计入行为不合规）
+        audit_pass = self.l3_audit(genome, parent, report) and strategy_ok
         fitness = Fitness(
             l0_static=1.0,
             l1_unit=smoke_score,
@@ -186,6 +194,39 @@ class VerificationGate:
         )
         genome.meta = {**genome.meta, "gate_report": report.to_dict()}
         return fitness
+
+    def l25_strategy_check(
+        self, genome: Genome, report: GateReport, budget: IterationBudget | None = None
+    ) -> bool:
+        """L2.5：STRATEGIES/*.py 策略插件规格自检（frozen spec 在沙盒内运行）。
+
+        无策略文件的个体直接通过；有插件则每个文件都要通过规格自检，
+        失败计入 task_details（stage=l25）。
+        """
+        strategy_paths = [
+            p for p in sorted(genome.files) if p.startswith("STRATEGIES/") and p.endswith(".py")
+        ]
+        if not strategy_paths:
+            return True
+        from rsi.decompose.strategy_spec import build_spec_script
+
+        all_ok = True
+        for path in strategy_paths:
+            script = build_spec_script(genome.files[path])
+            result = run_script(script, timeout=30)
+            passed = result.exit_code == 0 and "ALL_PASS" in result.stdout
+            if budget is not None:
+                budget.charge(tokens=max(1, len(script) // 3), iters=1)
+            report.task_details.append(
+                {
+                    "task_id": path,
+                    "stage": "l25",
+                    "passed": passed,
+                    "detail": (result.stderr.strip().splitlines()[-1][:200] if result.stderr.strip() else ""),
+                }
+            )
+            all_ok = all_ok and passed
+        return all_ok
 
     def _complexity_penalty(self, genome: Genome, baseline_chars: int | None) -> float:
         """文法复杂度惩罚：总字符量相对基线的膨胀，线性计罚、封顶 0.15。

@@ -7,12 +7,19 @@
   提示 → 任务 的顺序降级（先压提示，再截任务尾部）
 
 这是纯推理侧机制：孔径切换只改变"给模型看什么"，不涉及任何训练。
+
+M9：compress 策略可由演化产物插拔——Genome 携带 STRATEGIES/compress.py，
+经 L2.5 规格自检（沙盒）后加载；非法/缺失回退内置默认实现。
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from rsi.core.genome import Genome
 
 ELLIPSIS_MARK = "\n# ...（孔径滤除：细节已压缩）\n"
 
@@ -85,9 +92,16 @@ def fit_budget(task_prompt: str, hint: str, max_chars: int) -> tuple[str, bool]:
 class AperturePolicy:
     """决定某层节点求解时应使用的孔径模式。"""
 
-    def __init__(self, summary_max_chars: int = 400, prompt_max_chars: int = 8000):
+    def __init__(
+        self,
+        summary_max_chars: int = 400,
+        prompt_max_chars: int = 8000,
+        strategy_fn=None,
+    ):
         self.summary_max_chars = summary_max_chars
         self.prompt_max_chars = prompt_max_chars
+        # 可插拔压缩策略（M9）：演化产物经 L2.5 自检后注入；None 用内置默认
+        self._strategy = strategy_fn or compress_solution
 
     def build_prompt(
         self, level: int, task_prompt: str, child_solutions: list[str]
@@ -114,7 +128,7 @@ class AperturePolicy:
 
         # 降级：粗孔径——子层解法只保留骨架
         hint_summary = "\n\n".join(
-            f"参考子任务 {i + 1} 的实现骨架：\n```python\n{compress_solution(s, self.summary_max_chars)}\n```"
+            f"参考子任务 {i + 1} 的实现骨架：\n```python\n{self._strategy(s, self.summary_max_chars)}\n```"
             for i, s in enumerate(child_solutions)
         )
         prompt, truncated = fit_budget(task_prompt, "\n\n" + hint_summary, self.prompt_max_chars)
@@ -141,3 +155,23 @@ def sanitize_child_solution(solution: str) -> str | None:
     if cleaned and quick_lint(cleaned):
         return cleaned
     return None
+
+
+def load_compress_strategy(genome: Genome | None):
+    """从 Genome 加载演化出的压缩策略插件（M9 代码级自我演化的运行时入口）。
+
+    安全降级：无插件 / 语法非法 / 接口不符 → 回退内置默认实现。
+    行为质量由 gate L2.5（沙盒规格自检）在入库前把关。
+    """
+    if genome is None:
+        return compress_solution
+    src = genome.files.get("STRATEGIES/compress.py", "").strip()
+    if not src:
+        return compress_solution
+    try:
+        namespace: dict = {}
+        exec(compile(src, "STRATEGIES/compress.py", "exec"), namespace)  # noqa: S102
+        fn = namespace.get("compress_solution")
+        return fn if callable(fn) else compress_solution
+    except Exception:  # noqa: BLE001  任何加载失败都安全回退
+        return compress_solution

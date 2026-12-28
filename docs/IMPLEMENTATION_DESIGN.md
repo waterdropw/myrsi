@@ -418,3 +418,25 @@ P3「上下文与多尺度推理」的核心机制，全部**纯推理侧**（�
 **验收（2026-12-28 真实压测，runs/m8_smoke.log，2 轮 × 3 题 × depth1）**：
 - 零崩溃 ✅、适应度 0.980 跨轮不回退 ✅、多分支分解（branching=2）+ 孔径执行上下文受控（2278c/3130c）✅
 - 110 个单测全绿。**M8 关闭**——P1~P4 全部阶段在推理侧交付完毕。
+
+---
+
+## 15. M9 交付记录（代码级自我演化元闭环，已完成）
+
+"自我演化迭代"从**改自己的说明书**（Prompt/Skill 文本）跃迁到**改自己的工具**（Python 策略代码）。
+安全边界：验证器与 evals 永不可被演化触碰（不可变内核不变），可演化面仅限白名单策略插件区。
+
+| 交付物 | 文件 | 说明 |
+|---|---|---|
+| 策略插件区 | `axioms/STRATEGIES/compress.py` + gate `ALLOWED_PATH` | Genome 可携带 `STRATEGIES/*.py`（路径白名单扩展），初始内容为内置默认压缩策略 |
+| frozen 规格自检 | `rsi/decompose/strategy_spec.py` | `build_spec_script`：策略源码 + frozen 断言（短输入原样返回 / 保留签名 / 长度上界 / 异常安全）拼接为沙盒自检脚本——**规格本身不可被演化触碰** |
+| L2.5 规格门 | `rsi/verify/gate.py` | 携带策略文件的个体在 L2 后过 L2.5（沙盒跑 frozen spec）；失败 → `l3_audit=0`（行为不合规）→ 选择压力淘汰 |
+| rewrite_code 算子 | `rsi/grammar/operators.py` | 第 6 个产生式规则：文件级重写策略插件；本地卫生检查（compile + 入口函数存在），进一步规格验证交 L2.5 沙盒；无策略文件时安全 skip |
+| 运行时插件加载 | `rsi/decompose/context.py` | `load_compress_strategy(genome)`：语法非法/接口不符安全回退内置默认；`TreeExecutor` 默认注入 genome 携带的策略 |
+
+**验收（2026-12-28）**：
+- 124 个单测全绿（含全链路：演化产物 → L2.5 沙盒门 → 运行时加载生效；爆炸策略被规格门拦下压低适应度）
+- 真实演化冒烟（runs/m9_smoke.log）：含策略文件的种子正常过 L2.5（fitness 0.980）；rewrite_code 进入规则池
+  （weight 0.233）；gen2 出现回归失败的子代被既有防线拦截（mean 下降但 HOF 冠军 0.980 不回退）✅
+- 真实 LLM 改代码的规模化成功率观察留待长程压测（`rsi longrun` + 更多代际）。
+  **M9 关闭**——框架具备"以自身下一目标为演化靶"的元闭环能力。

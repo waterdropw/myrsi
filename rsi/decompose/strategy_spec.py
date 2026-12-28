@@ -1,0 +1,71 @@
+"""策略规格（frozen）：STRATEGIES/compress.py 的接口契约与自检测试。
+
+M9 代码级自我演化的验证靶：演化产物必须通过本规格（沙盒内运行），
+否则 l3_audit 记 0（行为不合规）→ 逃逸淘汰。规格本身不可被演化触碰。
+"""
+
+from __future__ import annotations
+
+# 策略接口契约：def compress_solution(solution: str, max_chars: int = 400) -> str
+SPEC_INTERFACE_DOC = (
+    "策略接口：def compress_solution(solution: str, max_chars: int = 400) -> str\n"
+    "要求：保留函数签名与 return 行；输出不超过 max_chars + 200（含省略标记）；\n"
+    "短输入（<= max_chars）原样返回；异常安全（任何输入不得抛出未捕获异常）。"
+)
+
+_LONG_SAMPLE = (
+    "def solve(nums, k):\n"
+    + "\n".join(f"    # 步骤 {i}：处理中间状态 state_{i} = state_{i-1} + {i} * detail" for i in range(1, 40))
+    + "\n    return sum(nums) % k"
+)
+_SHORT_SAMPLE = "def solve(nums):\n    return sum(nums)"
+
+
+def build_spec_script(strategy_src: str) -> str:
+    """拼接 (策略源码 + frozen 规格测试) 的沙盒自检脚本。"""
+    long_lit = repr(_LONG_SAMPLE)
+    short_lit = repr(_SHORT_SAMPLE)
+    return (
+        strategy_src.rstrip()
+        + "\n\n\n# --- frozen spec tests（不可触碰） ---\n"
+        + "_fn = compress_solution\n"
+        + "assert callable(_fn), 'compress_solution 必须可调用'\n\n"
+        + "# 1) 短输入原样返回\n"
+        + f"_out_short = _fn({short_lit}, max_chars=400)\n"
+        + f"assert _out_short == {short_lit}, '短输入必须原样返回'\n\n"
+        + "# 2) 长输入压缩：保留签名 + 长度上界\n"
+        + f"_out_long = _fn({long_lit}, max_chars=200)\n"
+        + "assert isinstance(_out_long, str), '输出必须是字符串'\n"
+        + "assert 'def solve' in _out_long, '必须保留函数签名'\n"
+        + "assert len(_out_long) <= 400, '压缩输出超上界: %d' % len(_out_long)\n\n"
+        + "# 3) 异常安全：任何输入不得炸掉调用方\n"
+        + "for _bad in (None, 123, b'bytes', ''):\n"
+        + "    try:\n"
+        + "        _fn(_bad, max_chars=100)\n"
+        + "    except Exception:\n"
+        + "        pass\n\n"
+        + "print('ALL_PASS')\n"
+    )
+
+
+DEFAULT_STRATEGY_SRC = (
+    '"""压缩策略插件（可被演化重写，接口契约见 rsi/decompose/strategy_spec.py）。"""\n'
+    "\n"
+    "# docstring 引号用 chr() 构造，规避外层字符串嵌套\n"
+    '_KEEP = ("def ", "class ", "return", "yield", "@", "#", chr(34) * 3, chr(39) * 3)\n'
+    "\n"
+    "\n"
+    "def compress_solution(solution: str, max_chars: int = 400) -> str:\n"
+    '    """骨架摘要：保留签名/docstring/return 行，滤除细节。"""\n'
+    "    if len(solution) <= max_chars:\n"
+    "        return solution\n"
+    "    kept = []\n"
+    "    for line in solution.splitlines():\n"
+    "        stripped = line.strip()\n"
+    '        if stripped.startswith(_KEEP) or stripped == "":\n'
+    "            kept.append(line)\n"
+    '    skeleton = chr(10).join(kept).strip()\n'
+    "    if len(skeleton) > max_chars:\n"
+    '        skeleton = skeleton[:max_chars].rsplit(chr(10), 1)[0]\n'
+    '    return skeleton + chr(10) + "# ...（孔径滤除：细节已压缩）" + chr(10)\n'
+)

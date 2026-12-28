@@ -162,8 +162,11 @@ def test_engine_survives_operator_exception() -> None:
     engine = RewriteEngine(BoomProvider(lambda p: ""), rng=random.Random(0))
     budget = IterationBudget(max_iters=2)
     _, traces = engine.rewrite(Genome(files=long_files), budget)
-    assert all(t.status == "error" for t in traces)
+    # M9 后规则池含 rewrite_code：无 STRATEGIES 文件时安全 skip（不调 provider），
+    # 其余算子异常被捕获记 error——两种状态都证明"不炸整代"
     assert traces
+    assert all(t.status in {"error", "skipped"} for t in traces)
+    assert any(t.status == "error" for t in traces)  # 异常确实被捕获记录
 
 
 def test_rule_weights_pick_mutate_mostly() -> None:

@@ -89,6 +89,21 @@ RULES: dict[str, ProductionRule] = {
             "[符号 {name} @ {path}]\n{content}"
         ),
     ),
+    "rewrite_code": ProductionRule(
+        name="rewrite_code",
+        operator="rewrite_code",
+        weight=0.15,
+        max_rewrites=1,
+        prompt_template=(
+            "下面是一个可演化策略插件的完整源码（接口：def compress_solution(solution: str, "
+            "max_chars: int = 400) -> str）。规格要求：短输入（<= max_chars）原样返回；"
+            "长输入压缩后保留函数签名与 return 行，输出长度不超过 max_chars + 200；"
+            "异常安全（任何输入不得抛出未捕获异常）。请重写此策略，使其在满足规格的前提下"
+            "压缩得更智能（例如保留关键控制流行、丢弃纯赋值细节）。只返回完整 Python 源码，"
+            "不要任何解释。\n\n"
+            "[策略文件 {path}]\n{content}"
+        ),
+    ),
 }
 
 
@@ -240,11 +255,49 @@ def op_parameterize(genome: Genome, provider: MutatorProvider, rng: random.Rando
         _estimate_tokens(prompt)
 
 
+def op_rewrite_code(genome: Genome, provider: MutatorProvider, rng: random.Random,
+                    rule: ProductionRule) -> tuple[Genome, RewriteTrace, int]:
+    """M9 代码级演化：文件级重写 STRATEGIES/*.py 策略插件。
+
+    安全边界：只触碰白名单内的策略文件（gate L0 拦截越界），
+    产物必须通过 L2.5 frozen 规格自检（沙盒）才能入库。
+    """
+    strategy_paths = sorted(
+        p for p in genome.files if p.startswith("STRATEGIES/") and p.endswith(".py")
+    )
+    if not strategy_paths:
+        return genome, RewriteTrace(rule.name, "", "skipped", "no strategy files"), 0
+    path = rng.choice(strategy_paths)
+    content = genome.files[path]
+    prompt = rule.prompt_template.format(path=path, content=content)
+    out = provider.complete("mutator", prompt, system=_MUTATOR_SYSTEM, cache=False)
+    new_src = extract_code_block(out) if "```" in out else out.strip()
+    if not new_src or new_src == content:
+        return genome, RewriteTrace(rule.name, path, "skipped", "no change"), _estimate_tokens(prompt)
+    # 基本卫生：必须能 compile 且仍定义入口函数（进一步规格验证由 L2.5 沙盒把关）
+    try:
+        compile(new_src, path, "exec")
+    except SyntaxError as exc:
+        return genome, RewriteTrace(rule.name, path, "skipped", f"syntax error: {exc.msg}"), \
+            _estimate_tokens(prompt)
+    if "def compress_solution" not in new_src:
+        return genome, RewriteTrace(rule.name, path, "skipped", "entry fn missing"), \
+            _estimate_tokens(prompt)
+    child = Genome(
+        files={**genome.files, path: new_src + "\n"},
+        generation=genome.generation + 1,
+        parent_ids=[genome.id],
+        meta={**genome.meta},
+    )
+    return child, RewriteTrace(rule.name, path, "applied"), _estimate_tokens(prompt + out)
+
+
 _OPERATORS = {
     "mutate": op_mutate,
     "expand": op_expand,
     "prune": op_prune,
     "parameterize": op_parameterize,
+    "rewrite_code": op_rewrite_code,
 }
 
 
