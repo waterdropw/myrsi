@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,7 +43,7 @@ class ProviderConfig:
     role_models: dict[str, str]
     model_queue: tuple[str, ...] = ()            # 多模型队列（M11+，failover 轮转）
     model_rpm: dict[str, int] | None = None      # 每模型独立 RPM 上限
-    model_tiers: dict[str, str] | None = None    # M19.3: 档位别名（heavy/main/light → 模型名）
+    model_tiers: dict[str, tuple[str, ...]] | None = None  # M19.3: 档位 → 模型池（并发轮转分摊）
 
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -60,10 +61,18 @@ def _resolve_env(value: str) -> str:
     return _ENV_PATTERN.sub(_sub, value)
 
 
-def _resolve_tiers(raw: dict, roles: dict[str, str]) -> dict[str, str]:
-    """M19.3: 解析模型档位别名——缺失档位从 role/queue 推导（开箱可用）。"""
-    tiers = {str(k): str(v) for k, v in raw.items()}
-    main = tiers.get("main") or roles.get("executor", "")
+def _resolve_tiers(raw: dict, roles: dict[str, str]) -> dict[str, tuple[str, ...]]:
+    """M19.3: 解析档位 → 模型池（值可为 str 或 list，统一归一化为 tuple）。
+
+    缺失档位从 role/queue 推导（开箱可用）；池内多模型由 complete 的
+    round-robin 分摊并发负载，限流时仍有 failover 兜底。
+    """
+    tiers: dict[str, tuple[str, ...]] = {}
+    for key, value in raw.items():
+        pool = (value,) if isinstance(value, str) else tuple(str(v) for v in value)
+        if pool:
+            tiers[str(key)] = pool
+    main = tiers.get("main") or (roles.get("executor", ""),)
     tiers.setdefault("main", main)
     tiers.setdefault("light", tiers["main"])
     tiers.setdefault("heavy", tiers["main"])
@@ -102,8 +111,7 @@ def load_config(config_path: str | Path = "config/llm.yaml") -> ProviderConfig:
         role_models=roles,
         model_queue=tuple(prov.get("model_queue", []) or []),
         model_rpm={str(k): int(v) for k, v in (prov.get("model_rpm", {}) or {}).items()},
-        # M19.3: 模型档位（Claude Code opus/sonnet/haiku 语义）——未配置时 main/light
-        # 回退 executor 角色模型、heavy 回退队列次位（failover 兑底），保证开箱可用
+        # M19.3: 档位 → 模型池（round-robin 分摊并发负载；限流时 failover 兑底）
         model_tiers=_resolve_tiers(prov.get("model_tiers", {}) or {}, roles),
     )
 
@@ -120,6 +128,8 @@ class LLMProvider:
             raise NotImplementedError(f"暂不支持协议: {config.protocol}（预留 openai 分支）")
         self._config = config
         self._cache = DiskCache()
+        self._tier_rr: dict[str, int] = {}          # M19.3: 档位 → round-robin 游标
+        self._rr_lock = threading.Lock()
         from rsi.llm.scheduler import ModelScheduler
 
         self._scheduler = (
@@ -150,6 +160,13 @@ class LLMProvider:
     MAX_BACKOFF_SECONDS: ClassVar[float] = 600.0
     RETRIES_PER_MODEL: ClassVar[int] = 3          # 单模型内短退避重试次数，仍限流则 failover
     FAILOVER_WAIT: ClassVar[float] = 30.0         # 全队列耗尽后的全局等待（秒）
+
+    def _next_rr(self, tier: str, pool_size: int) -> int:
+        """M19.3: 档位内 round-robin 游标（线程安全，并发下均匀分摊到池内各模型）。"""
+        with self._rr_lock:
+            idx = self._tier_rr.get(tier, 0)
+            self._tier_rr[tier] = (idx + 1) % pool_size
+        return idx
 
     def _post_messages(
         self, model: str, messages: list[dict[str, str]], cache: bool = True, **overrides: Any
@@ -225,11 +242,15 @@ class LLMProvider:
         cache=True 时相同请求直接复用磁盘缓存（评估类调用）；
         变异类调用应传 cache=False 以保持多样性。
         """
-        # M19.3: 档位覆盖优先（tier=heavy/main/light → 模型名），其次显式 model
+        # M19.3: 档位覆盖优先（tier → 模型池 round-robin 分摊），其次显式 model
         tier = overrides.pop("tier", None)
         explicit_model = overrides.pop("model", None)
         if tier:
-            model = (self._config.model_tiers or {}).get(str(tier)) or self._config.role_models[role]
+            pool = (self._config.model_tiers or {}).get(str(tier))
+            if pool:
+                model = pool[self._next_rr(str(tier), len(pool))]
+            else:
+                model = self._config.role_models[role]
         elif explicit_model:
             model = str(explicit_model)
         else:
