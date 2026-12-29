@@ -639,3 +639,14 @@ hard subset（8 题，基线通过率 < 100%）上的 4 代 code-only 演化 vs 
 后续所有演化实验默认应使用 hard subset（`--hard-subset`）作为任务集，
 否则无区分度。gen3/4 mean=0.180 的失败子代被正确压制，HOF 不回退在难题上依然成立。
 
+### M19.1 credit 驱动动态分支拓扑（2026-12-29）
+
+`decompose(credit_prior=...)`：消费 M14 Shapley 功劳（genome.meta["branch_credits"]，
+task_id 的 `S<idx>` 后缀聚合回策略类型）→ **策略顺序按功劳降序 + 分支配额最大余额法**
+（总预算恒 = branching，功劳极低的策略配额 0 = 被动态拓扑裁剪）。
+无功劳/功劳无差异 → 回退旧版均匀轮换（行为完全兼容，174 单测含旧版等价测试）。
+CLI：`decompose --credit-driven`（自动读取 genome.meta）。
+数据流闭环：`execute --shapley`（功劳写入 meta）→ `decompose --credit-driven`（功劳消费）
+——**分支拓扑从静态轮换升级为功劳反馈的自适应形态**（M20 的组织演化即在此基础上进行）。
+M19.2（受控事实共享）/ M19.3（异构分支）待后续。
+
