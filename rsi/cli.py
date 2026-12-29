@@ -445,8 +445,22 @@ def cmd_execute(args: argparse.Namespace) -> int:
     budget = IterationBudget(
         max_iters=args.depth * 8 + 24, max_tokens=args.max_tokens, timeout_seconds=1800
     )
-    decomposer = LadderDecomposer(provider, max_depth=args.depth)
-    tree = decomposer.decompose(task, budget)
+    decomposer = LadderDecomposer(provider, genome=genome, max_depth=args.depth)
+    credit_prior = None
+    if getattr(args, "credit_driven", False):
+        # M19.1: 消费历史分支功劳（execute --shapley 写入 meta）→ 动态分支拓扑
+        credit_prior = genome.meta.get("branch_credits")
+        print(
+            f"模式: credit 驱动分支拓扑（{len(credit_prior)} 条历史功劳）"
+            if credit_prior
+            else "模式: credit 驱动分支拓扑（无历史功劳 → 均匀轮换回退）"
+        )
+    tree = decomposer.decompose(
+        task, budget,
+        branching=getattr(args, "branching", 1),
+        max_nodes=getattr(args, "max_nodes", 16),
+        credit_prior=credit_prior,
+    )
     resume_store = None
     if getattr(args, "resume", False):
         # M17.1: 断点续跑——已验证节点从磁盘恢复，新验证节点立即落盘
@@ -639,6 +653,9 @@ def main(argv: list[str] | None = None) -> int:
     exec_p.add_argument("--resume", action="store_true", help="M17.1: 断点续跑（已验证节点从磁盘恢复）")
     exec_p.add_argument("--fact-sharing", action="store_true", help="M19.2: 同层兄弟受控事实共享（验证通过的解法骨架）")
     exec_p.add_argument("--tier-routing", action="store_true", help="M19.3: 按层难度路由模型档（难层 heavy/中层 main/简单层 light）")
+    exec_p.add_argument("--branching", type=int, default=1, help="每层兄弟变体数（>1 多分支 + 不同简化策略）")
+    exec_p.add_argument("--credit-driven", action="store_true", help="M19.1: credit 驱动分支拓扑（消费 genome.meta 历史功劳）")
+    exec_p.add_argument("--max-nodes", type=int, default=16, help="分解树节点上限")
     exec_p.add_argument("--genome", help="用于求解的 Genome id（默认取最新）")
     exec_p.add_argument("--max-tokens", type=int, default=100_000, help="token 预算")
     lr_p = sub.add_parser("longrun", help="P4 长程稳定性压测（连续多轮全链路）")
