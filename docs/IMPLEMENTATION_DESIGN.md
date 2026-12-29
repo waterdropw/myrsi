@@ -702,3 +702,26 @@ model_tiers:
 - 限流/挂起仍由 scheduler failover 兜底（分摊是主动的，failover 是被动的——互补）；
 - 5+ 个新单测（str/list 归一化、轮转分摊、显式 model 覆盖），179 全绿。
 
+### M20 组织结构进入演化循环（2026-12-29）——M 系列顶层收尾
+
+**组织形态成为 genome 的一部分**：`STRATEGIES/branching.py`（可演化文件，M9 机制复用）——
+`allocate_branches(base, credit_prior) -> {策略索引: 配额}`，M19.1 的线性分配逻辑
+迁入 genome 作为演化起点。
+
+**数据流闭环（完整）**：
+```text
+decompose --credit-driven（消费功劳）→ 分解树执行 → execute --shapley（功劳入 meta）
+→ 演化循环 rewrite_code 变异 branching.py → L2.5 frozen 规格门（预算守恒/非负/异常安全）
+→ 下一代 genome 的组织策略更新 → 更优分支拓扑
+```
+
+**安全设计**：
+1. frozen 规格（L2.5）：预算守恒、非负 int、异常安全、高功劳配额 ≥ 低功劳——
+   演化产物违规即拒绝入库（沙盒实测验证）；
+2. 消费端保底：genome 组织策略输出违规/炸异常 → 回退内置线性分配（不炸分解器）；
+3. 无 genome/无文件 → 内置实现（向后兼容）。
+
+6 个新单测（种子过规格/违规产物被拒/演化策略生效/违规回退保底），185 全绿。
+**至此论文验证有效的结构化要素全部成为可演化对象：知识（SKILLS）→ 策略代码
+（STRATEGIES）→ 组织形态（branching.py）——完整的三层演化空间。**
+
