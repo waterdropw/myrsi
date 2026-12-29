@@ -112,6 +112,13 @@ class LadderDecomposer:
         self._runner = runner
         self._genome = genome
         self._max_depth = max_depth
+        self._pool_texts: list[str] | None = None  # M19.4: 演化池的策略文本（_strategy_plan 填充）
+
+    def _strategy_text(self, index: int) -> str:
+        """M19.4: 取策略文本——演化池优先，回退内置四策略。"""
+        if self._pool_texts and index < len(self._pool_texts):
+            return self._pool_texts[index]
+        return _SIMPLIFY_STRATEGIES[index % len(_SIMPLIFY_STRATEGIES)]
 
     def decompose(
         self,
@@ -143,7 +150,11 @@ class LadderDecomposer:
                         continue  # 该策略配额已用尽（低功劳策略可能为 0 → 被裁剪）
                     if budget.exhausted or len(tree.nodes) >= max_nodes:
                         return tree
-                    variant = self._make_variant(parent_task, level, task.id, strategy_index=strategy_index)
+                    variant = self._make_variant(
+                        parent_task, level, task.id,
+                        strategy_index=strategy_index,
+                        strategy_text=self._strategy_text(strategy_index),
+                    )
                     if variant is None:
                         continue  # LLM 拒绝简化或输出非法 → 该分支终止
                     budget.charge(tokens=300, iters=1)
@@ -176,25 +187,31 @@ class LadderDecomposer:
     def _strategy_plan(
         self, branching: int, credit_prior: dict[str, float] | None
     ) -> tuple[list[int], dict[int, int]]:
-        """M19.1+M20: 组织策略由 genome 决定（STRATEGIES/branching.py 可演化）。
+        """M19.1+M19.4+M20: 组织策略与分工词汇表均由 genome 决定。
 
-        genome 携带 branching.py 且输出合规 → 用演化产物分配配额；
-        非法输出（预算不守恒/负值/炸异常）→ 回退内置实现（保底）；
-        无 genome/无文件 → 内置线性分配（与 M19.1 一致）。
+        genome 的 STRATEGIES/branching.py 提供 STRATEGY_POOL（分工词汇表）与
+        allocate_branches（分配逻辑），两者均可演化；
+        输出违规 → 回退内置实现（保底）；无 genome → 内置线性分配。
         """
         n = len(_SIMPLIFY_STRATEGIES)
         total = max(1, branching)
-        # M20: 优先演化产物
+        # M20: 优先演化产物（池 + 分配逻辑）
         evolved = self._load_branching_strategy()
         if evolved is not None:
             try:
-                raw = evolved(total, credit_prior)
-                pairs = [(int(k), int(v)) for k, v in raw.items()]
+                raw = evolved(total, credit_prior or {})
+                pairs = [(str(k), int(v)) for k, v in raw.items()]
                 if sum(v for _, v in pairs) == total and all(v >= 0 for _, v in pairs):
-                    quota = dict(pairs)
-                    order = sorted(range(n), key=lambda i: -quota.get(i, 0))
-                    return order, {i: quota.get(i, 0) for i in range(n)}
-            except Exception:  # noqa: BLE001, S110 违规/异常 → 保底内置
+                    pool = self._load_strategy_pool()
+                    # id → 策略文本（池条目优先，未知 id 回退占位）
+                    desc = {e["id"]: e["description"] for e in pool}
+                    self._pool_texts = [desc.get(sid, sid) for sid, _ in pairs]
+                    quota = {}
+                    for i, (sid, v) in enumerate(pairs):
+                        quota[i] = v
+                    order = sorted(range(len(pairs)), key=lambda i: -quota[i])
+                    return order, quota
+            except Exception:  # noqa: BLE001, S110  违规/异常 → 保底内置
                 pass
         if not credit_prior:
             base, extra = divmod(total, n)
@@ -240,10 +257,28 @@ class LadderDecomposer:
         except Exception:  # noqa: BLE001
             return None
 
+    def _load_strategy_pool(self) -> list[dict[str, str]]:
+        """M19.4: 从 genome 动态加载分工词汇表（无则回退内置四策略）。"""
+        if self._genome is None:
+            return [{"id": f"s{i}", "description": d} for i, d in enumerate(_SIMPLIFY_STRATEGIES)]
+        src = self._genome.files.get("STRATEGIES/branching.py")
+        if not src:
+            return [{"id": f"s{i}", "description": d} for i, d in enumerate(_SIMPLIFY_STRATEGIES)]
+        try:
+            namespace: dict[str, Any] = {}
+            exec(compile(src, "STRATEGIES/branching.py", "exec"), namespace)  # noqa: S102
+            pool = namespace.get("STRATEGY_POOL")
+            if isinstance(pool, (list, tuple)) and pool:
+                return list(pool)
+        except Exception:  # noqa: BLE001, S110
+            pass
+        return [{"id": f"s{i}", "description": d} for i, d in enumerate(_SIMPLIFY_STRATEGIES)]
+
     def _make_variant(
-        self, task: Task, level: int, root_id: str, strategy_index: int = 0
+        self, task: Task, level: int, root_id: str,
+        strategy_index: int = 0, strategy_text: str | None = None,
     ) -> Task | None:
-        strategy = _SIMPLIFY_STRATEGIES[strategy_index % len(_SIMPLIFY_STRATEGIES)]
+        strategy = strategy_text or _SIMPLIFY_STRATEGIES[strategy_index % len(_SIMPLIFY_STRATEGIES)]
         prompt = (
             f"原任务：\n{task.prompt}\n\n原任务验证测试：\n{task.test}\n\n"
             f"请生成一个难度降低一级的同构变体，简化策略：{strategy}。"
