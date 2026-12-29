@@ -664,3 +664,25 @@ M19.2（受控事实共享）/ M19.3（异构分支）待后续。
 默认关闭（行为与旧版一致）；`execute --fact-sharing` 开启；
 `report.fact_shared_ids` 观测消费节点。4 个新单测，174 全绿。
 
+### M19.3 模型档位层 + 按层难度路由（2026-12-29，参考 Claude Code 分级）
+
+参考 Claude Code 的 opus/sonnet/haiku 分级语义，落地为框架的**模型档位层**：
+
+```yaml
+model_tiers:
+  heavy: glm-5.3              # 难层/规划（挂起由 failover 兜底）
+  main: deepseek-v4.1-flash   # 主力求解
+  light: deepseek-v4.1-flash  # 轻量任务（队列扩展后可换更轻模型）
+```
+
+- `ProviderConfig.model_tiers`：档位别名 → 模型名，缺失档位从 role/queue 推导（开箱可用）；
+- `complete(tier=...)`：档位覆盖优先于角色默认（显式 model 亦支持）；
+- `HarnessRunner.run_task/run_tasks(tier=...)` 透传；
+- `TreeExecutor(tier_routing=True)` **按层难度路由**（Claude Code 语义）：
+  难层（L0/L1）= heavy、中层（L2）= main、简单层（L3+）= light——
+  越简单的变体越不需要强模型（成本优化）；
+- CLI：`execute --tier-routing`。5 个新单测，179 全绿。
+
+**M19 全景**：credit 驱动拓扑（19.1）+ 受控事实共享（19.2）+ 模型档位路由（19.3）
+——论文验证有效的结构化要素（信息不对称/功劳分配/模型分级）全部代码化。
+
