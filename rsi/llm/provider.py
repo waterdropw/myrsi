@@ -42,6 +42,7 @@ class ProviderConfig:
     role_models: dict[str, str]
     model_queue: tuple[str, ...] = ()            # 多模型队列（M11+，failover 轮转）
     model_rpm: dict[str, int] | None = None      # 每模型独立 RPM 上限
+    model_tiers: dict[str, str] | None = None    # M19.3: 档位别名（heavy/main/light → 模型名）
 
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -57,6 +58,16 @@ def _resolve_env(value: str) -> str:
         return resolved
 
     return _ENV_PATTERN.sub(_sub, value)
+
+
+def _resolve_tiers(raw: dict, roles: dict[str, str]) -> dict[str, str]:
+    """M19.3: 解析模型档位别名——缺失档位从 role/queue 推导（开箱可用）。"""
+    tiers = {str(k): str(v) for k, v in raw.items()}
+    main = tiers.get("main") or roles.get("executor", "")
+    tiers.setdefault("main", main)
+    tiers.setdefault("light", tiers["main"])
+    tiers.setdefault("heavy", tiers["main"])
+    return tiers
 
 
 def load_config(config_path: str | Path = "config/llm.yaml") -> ProviderConfig:
@@ -91,6 +102,9 @@ def load_config(config_path: str | Path = "config/llm.yaml") -> ProviderConfig:
         role_models=roles,
         model_queue=tuple(prov.get("model_queue", []) or []),
         model_rpm={str(k): int(v) for k, v in (prov.get("model_rpm", {}) or {}).items()},
+        # M19.3: 模型档位（Claude Code opus/sonnet/haiku 语义）——未配置时 main/light
+        # 回退 executor 角色模型、heavy 回退队列次位（failover 兑底），保证开箱可用
+        model_tiers=_resolve_tiers(prov.get("model_tiers", {}) or {}, roles),
     )
 
 
@@ -211,7 +225,15 @@ class LLMProvider:
         cache=True 时相同请求直接复用磁盘缓存（评估类调用）；
         变异类调用应传 cache=False 以保持多样性。
         """
-        model = self._config.role_models[role]
+        # M19.3: 档位覆盖优先（tier=heavy/main/light → 模型名），其次显式 model
+        tier = overrides.pop("tier", None)
+        explicit_model = overrides.pop("model", None)
+        if tier:
+            model = (self._config.model_tiers or {}).get(str(tier)) or self._config.role_models[role]
+        elif explicit_model:
+            model = str(explicit_model)
+        else:
+            model = self._config.role_models[role]
         messages: list[dict[str, str]] = []
         if system:
             # Anthropic 协议中 system 为顶层字段

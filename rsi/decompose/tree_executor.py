@@ -65,12 +65,14 @@ class TreeExecutor:
         policy: AperturePolicy | None = None,
         resume_store: Any = None,
         fact_sharing: bool = False,
+        tier_routing: bool = False,
     ):
         self._runner = runner
         self._genome = genome
         self._budget = budget
         self._resume_store = resume_store  # M17.1: TreeStateStore，启用断点续跑
         self._fact_sharing = fact_sharing  # M19.2: 同层兄弟受控事实共享
+        self._tier_routing = tier_routing  # M19.3: 按层难度选模型档（Claude Code 分级语义）
         if policy is None:
             # M9/M10：默认注入 genome 携带的演化策略插件（缺失/非法回退内置默认）
             from rsi.decompose.context import load_compress_strategy, load_hint_strategy
@@ -129,7 +131,7 @@ class TreeExecutor:
                         + prompt
                     )
                     report.fact_shared_ids.append(node.task_id)
-                verified = self._solve_node(node, prompt)
+                verified = self._solve_node(node, prompt, tier=self._tier_for(node.level))
                 report.usage.append(
                     ContextUsage(
                         level=node.level,
@@ -167,13 +169,27 @@ class TreeExecutor:
 
     # ---------- 内部 ----------
 
-    def _solve_node(self, node: SubProblem, prompt: str) -> bool:
+    def _solve_node(self, node: SubProblem, prompt: str, tier: str | None = None) -> bool:
         solve_task = Task(id=node.task.id, prompt=prompt, test=node.task.test)
-        results, score = self._runner.run_tasks(self._genome, [solve_task])
+        results, score = self._runner.run_tasks(self._genome, [solve_task], tier=tier)
         self._budget.charge(tokens=sum(r.tokens for r in results), iters=1)
         if score != 1.0:
             return False
-        solution, _ = self._runner._solve(self._genome, solve_task)
+        solution, _ = self._runner._solve(self._genome, solve_task, tier=tier)
         node.solution = solution
         node.verified = True
         return True
+
+    def _tier_for(self, level: int) -> str | None:
+        """M19.3: 按层难度选模型档（Claude Code opus/sonnet/haiku 语义）。
+
+        难层（L0/L1）用 heavy，中层（L2）用 main，简单层（L3+）用 light——
+        越简单的变体越不需要强模型（成本优化）；未启用 tier_routing 返回 None。
+        """
+        if not self._tier_routing:
+            return None
+        if level <= 1:
+            return "heavy"
+        if level == 2:
+            return "main"
+        return "light"

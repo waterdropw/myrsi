@@ -45,18 +45,21 @@ class HarnessRunner:
         parts = [genome.files[p] for p in sorted(genome.files) if p.endswith(".md")]
         return _EXECUTOR_SYSTEM_HEADER + "\n\n".join(parts)
 
-    def _solve(self, genome: Genome, task: Task) -> tuple[str, int]:
+    def _solve(self, genome: Genome, task: Task, tier: str | None = None) -> tuple[str, int]:
         prompt = (
             f"任务：{task.prompt}\n\n"
             "请给出满足要求的 Python 实现（一个 ```python 代码块）。"
         )
-        out = self._provider.complete("executor", prompt, system=self._system_prompt(genome))
+        kwargs = {"system": self._system_prompt(genome)}
+        if tier:
+            kwargs["tier"] = tier  # M19.3: 按层难度选档（heavy/main/light）
+        out = self._provider.complete("executor", prompt, **kwargs)
         return extract_code_block(out), max(1, (len(prompt) + len(out)) // 3)
 
     # ---------- 运行 ----------
 
-    def run_task(self, genome: Genome, task: Task) -> TaskResult:
-        solution, tokens = self._solve_safe(genome, task)
+    def run_task(self, genome: Genome, task: Task, tier: str | None = None) -> TaskResult:
+        solution, tokens = self._solve_safe(genome, task, tier=tier)
         # 解法与测试拼接到同一模块运行（测试代码为 frozen assert 集合）
         script = f"{solution}\n\n# --- frozen tests ---\n{task.test}\nprint('ALL_PASS')\n"
         result = run_script(script, timeout=self._timeout)
@@ -68,23 +71,23 @@ class HarnessRunner:
             tokens=tokens,
         )
 
-    def _solve_safe(self, genome: Genome, task: Task) -> tuple[str, int]:
+    def _solve_safe(self, genome: Genome, task: Task, tier: str | None = None) -> tuple[str, int]:
         """单任务 LLM 调用失败（限流耗尽/网络/解析错误）不炸掉整代演化。
 
         降级策略：返回空解法 → 沙盒语法错误 → passed=False，
         错误信息留在 stderr_excerpt 供 InnerLoop 反思使用。
         """
         try:
-            return self._solve(genome, task)
+            return self._solve(genome, task, tier=tier)
         except Exception as exc:  # noqa: BLE001
             return f"# llm_call_failed for {task.id}: {str(exc)[:120]}", 0
 
     def run_tasks(
-        self, genome: Genome, tasks: list[Task], concurrency: int = 1
+        self, genome: Genome, tasks: list[Task], concurrency: int = 1, tier: str | None = None
     ) -> tuple[list[TaskResult], float]:
         """批量评估，返回 (逐任务结果, 通过率)。concurrency>1 时线程池并行。"""
         if concurrency <= 1:
-            results = [self.run_task(genome, t) for t in tasks]
+            results = [self.run_task(genome, t, tier=tier) for t in tasks]
         else:
             # 并行评估：LLM 调用与沙盒子进程均可安全并发；
             # 结果按任务顺序返回，预算汇总由调用方（gate）统一 charge
