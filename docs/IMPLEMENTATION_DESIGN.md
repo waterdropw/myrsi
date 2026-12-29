@@ -686,3 +686,19 @@ model_tiers:
 **M19 全景**：credit 驱动拓扑（19.1）+ 受控事实共享（19.2）+ 模型档位路由（19.3）
 ——论文验证有效的结构化要素（信息不对称/功劳分配/模型分级）全部代码化。
 
+### M19.3+ 档位升级为模型池（2026-12-29）
+
+`model_tiers` 值从单模型升级为**模型池**（str 或 list 均可，归一化 tuple）：
+
+```yaml
+model_tiers:
+  heavy: [kimi-k3.1-pro, glm-5.3]                      # 难层/规划
+  main: [deepseek-v4.1-flash, glm-5.3, kimi-k3.1-pro]  # 主力（高并发分摊）
+  light: [deepseek-v4.1-flash]
+```
+
+- `complete(tier=...)` 池内**线程安全 round-robin**（锁保护游标）——并发下均匀
+  分摊到池内各模型，最大化利用各模型的独立 RPM 配额；
+- 限流/挂起仍由 scheduler failover 兜底（分摊是主动的，failover 是被动的——互补）；
+- 5+ 个新单测（str/list 归一化、轮转分摊、显式 model 覆盖），179 全绿。
+
