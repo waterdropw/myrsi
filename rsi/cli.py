@@ -387,7 +387,17 @@ def cmd_decompose(args: argparse.Namespace) -> int:
     decomposer = LadderDecomposer(provider, runner=runner, genome=genome, max_depth=args.depth)
 
     print(f"分解 HumanEval/{args.humaneval_id}（depth={args.depth}, branching={args.branching}, solve={args.solve}）")
-    tree = decomposer.decompose(task, budget, branching=args.branching, max_nodes=args.max_nodes)
+    credit_prior = None
+    if getattr(args, "credit_driven", False):
+        # M19.1: 消费历史分支功劳（execute --shapley 写入 meta）→ 动态分支拓扑
+        credit_prior = genome.meta.get("branch_credits")
+        if credit_prior:
+            print(f"模式: credit 驱动分支拓扑（{len(credit_prior)} 条历史功劳参与策略配额）")
+        else:
+            print("模式: credit 驱动分支拓扑（genome 无历史功劳 → 均匀轮换回退）")
+    tree = decomposer.decompose(
+        task, budget, branching=args.branching, max_nodes=args.max_nodes, credit_prior=credit_prior
+    )
     if args.solve:
         tree = decomposer.solve_bottom_up(tree, budget)
 
@@ -607,6 +617,7 @@ def main(argv: list[str] | None = None) -> int:
     decomp_p.add_argument("--depth", type=int, default=3, help="分解层数（含原任务共 depth+1 层）")
     decomp_p.add_argument("--branching", type=int, default=1, help="每层兄弟变体数（>1 为多分支，各用不同简化策略）")
     decomp_p.add_argument("--max-nodes", type=int, default=16, help="分解树节点上限（防爆炸）")
+    decomp_p.add_argument("--credit-driven", action="store_true", help="M19.1: credit 驱动分支拓扑（消费 genome.meta 历史功劳）")
     decomp_p.add_argument("--solve", action="store_true", help="自底向上求解各层变体")
     decomp_p.add_argument("--distill", action="store_true", help="分解策略回流公理库")
     decomp_p.add_argument("--genome", help="用于求解的 Genome id（默认取最新）")

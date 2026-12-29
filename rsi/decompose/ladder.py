@@ -11,6 +11,7 @@ LADDER 思想（docs/PROJECT_PLAN.md 7.2/7.3，几何替换范式的数据侧应
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -118,27 +119,37 @@ class LadderDecomposer:
         budget: IterationBudget,
         branching: int = 1,
         max_nodes: int = 16,
+        credit_prior: dict[str, float] | None = None,
     ) -> LadderTree:
         """递归生成难度递减的变体树（仅分解，不求解）。
 
         branching>1 时每层生成多个兄弟变体（各采用不同简化策略），
         下一层沿每个兄弟继续展开（节点总数受 max_nodes 保护防爆炸）。
+
+        M19.1: credit_prior（M14 Shapley 功劳，task_id 含 S<idx> 策略后缀）非空时，
+        策略按历史功劳降序排列且高功劳策略获得更多分支配额（动态拓扑）；
+        缺省时与旧版行为完全一致（均匀轮换）。
         """
+        order, quota = self._strategy_plan(branching, credit_prior)
         tree = LadderTree(root_id=task.id)
         tree.add(SubProblem(level=0, task=task))
         frontier = [task]
         for level in range(1, self._max_depth + 1):
             next_frontier: list[Task] = []
             for parent_task in frontier:
-                for k in range(max(1, branching)):
+                produced_by: dict[int, int] = {}
+                for strategy_index in order:
+                    if produced_by.get(strategy_index, 0) >= quota.get(strategy_index, 0):
+                        continue  # 该策略配额已用尽（低功劳策略可能为 0 → 被裁剪）
                     if budget.exhausted or len(tree.nodes) >= max_nodes:
                         return tree
-                    variant = self._make_variant(parent_task, level, task.id, strategy_index=k)
+                    variant = self._make_variant(parent_task, level, task.id, strategy_index=strategy_index)
                     if variant is None:
                         continue  # LLM 拒绝简化或输出非法 → 该分支终止
                     budget.charge(tokens=300, iters=1)
                     tree.add(SubProblem(level=level, task=variant, parent_id=parent_task.id))
                     next_frontier.append(variant)
+                    produced_by[strategy_index] = produced_by.get(strategy_index, 0) + 1
             frontier = next_frontier
             if not frontier:
                 break
@@ -161,6 +172,47 @@ class LadderDecomposer:
         return tree
 
     # ---------- 内部 ----------
+
+    def _strategy_plan(
+        self, branching: int, credit_prior: dict[str, float] | None
+    ) -> tuple[list[int], dict[int, int]]:
+        """M19.1: 由历史功劳计算策略执行顺序与各策略分支配额。
+
+        无功劳数据 → 均匀轮换（旧版行为：兄弟总数 = branching）。
+        有功劳 → 功劳降序排列，总预算按功劳线性分配（最大余额法，总和恒 = branching）；
+        功劳极低的策略配额可为 0（被动态拓扑裁剪——低功劳不占预算）。
+        返回 (策略索引顺序, {策略索引: 配额})。
+        """
+        n = len(_SIMPLIFY_STRATEGIES)
+        total = max(1, branching)
+        if not credit_prior:
+            base, extra = divmod(total, n)
+            quota = {i: base + (1 if i < extra else 0) for i in range(n)}
+            return list(range(n)), quota
+        # task_id 形如 <root>_L<level>S<idx>——按 S<idx> 后缀聚合回策略类型
+        sums = [0.0] * n
+        counts = [0] * n
+        for tid, credit in credit_prior.items():
+            match = re.search(r"S(\d+)$", tid)
+            if match:
+                idx = int(match.group(1)) % n
+                sums[idx] += max(-1.0, min(1.0, credit))
+                counts[idx] += 1
+        means = [sums[i] / counts[i] if counts[i] else 0.0 for i in range(n)]
+        if all(m == means[0] for m in means):  # 功劳无差异 → 均匀
+            base, extra = divmod(total, n)
+            quota = {i: base + (1 if i < extra else 0) for i in range(n)}
+            return list(range(n)), quota
+        shifted = [m - min(means) for m in means]
+        total_pos = sum(shifted) or 1.0
+        raw = [total * s / total_pos for s in shifted]
+        quota = {i: int(raw[i]) for i in range(n)}
+        # 最大余额法：余数按小数部分降序补 1（总和恒 = branching）
+        remainder = total - sum(quota.values())
+        for i in sorted(range(n), key=lambda i: raw[i] - quota[i], reverse=True)[:max(0, remainder)]:
+            quota[i] += 1
+        order = sorted(range(n), key=lambda i: -means[i])
+        return order, quota
 
     def _make_variant(
         self, task: Task, level: int, root_id: str, strategy_index: int = 0
