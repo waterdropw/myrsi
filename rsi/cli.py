@@ -34,6 +34,7 @@ from rsi.verify.gate import VerificationGate
 from rsi.verify.hard_subset import build_hard_subset, load_hard_subset
 from rsi.verify.harness_runner import HarnessRunner
 from rsi.verify.humaneval import load_humaneval_tasks
+from rsi.verify.observed import ObservedFlywheel, TranscriptImporter
 from rsi.verify.tasks import load_tasks
 
 
@@ -71,6 +72,44 @@ def cmd_ping(_args: argparse.Namespace) -> int:
     provider = LLMProvider(load_config())
     reply = provider.complete("small_fast", "回复两个字符：OK")
     print(f"连通性 OK，模型回复: {reply.strip()[:50]!r}")
+    return 0
+
+
+def cmd_deploy_claude_code(args: argparse.Namespace) -> int:
+    """M21：把最新 genome 部署为 Claude Code 原生格式（skills + CLAUDE.md）。"""
+    store = AxiomStore(Path("axioms/.rsi-store"))
+    genome_ids = store.list_ids()
+    if not genome_ids:
+        print("错误: 公理库为空，请先执行 rsi seed", file=sys.stderr)
+        return 1
+    genome = store.load(args.genome or genome_ids[-1])
+    from rsi.deploy.claude_code import ClaudeCodeDeployer
+
+    report = ClaudeCodeDeployer(genome, project_root=args.project_root).deploy()
+    print(
+        f"== M21 部署 genome → Claude Code ==\n"
+        f"  genome: {genome.id}\n"
+        f"  skills: {', '.join(report.skills_written) or '无'}\n"
+        f"  strategies: {', '.join(report.strategies_written) or '无'}\n"
+        f"  CLAUDE.md: {'已更新' if report.claude_md_updated else '无变化'}\n"
+        f"  位置: {Path(args.project_root) / '.claude'}"
+    )
+    return 0
+
+
+def cmd_import_transcript(args: argparse.Namespace) -> int:
+    """M21：Claude Code 会话 transcript → 观测飞轮分桶（unverified，与主库隔离）。"""
+    samples = TranscriptImporter(source=args.source).parse(args.transcript)
+    if not samples:
+        print("transcript 中未找到可导入的会话对（无 user/assistant 消息）", file=sys.stderr)
+        return 1
+    written = ObservedFlywheel().add_observed(samples, path=args.out)
+    print(
+        f"== M21 观测轨迹回流 ==\n"
+        f"  导入: {written} 条（verified=False, bucket=observed）\n"
+        f"  来源: {args.source} / {args.transcript}\n"
+        f"  隔离: 观测分桶与门验证主飞轮物理隔离，训练侧按桶取用"
+    )
     return 0
 
 
@@ -523,6 +562,15 @@ def main(argv: list[str] | None = None) -> int:
     hard_p.add_argument("--genome", help="基线 Genome id（默认取最新）")
     hard_p.add_argument("--out", default="runs/hard_subset.json", help="输出路径")
     hard_p.set_defaults(func=cmd_eval_hard)
+    dep_p = sub.add_parser("deploy-claude-code", help="M21: genome → Claude Code（skills + CLAUDE.md）")
+    dep_p.add_argument("--genome", help="Genome id（默认取最新）")
+    dep_p.add_argument("--project-root", default=".", help="部署目标项目根目录")
+    dep_p.set_defaults(func=cmd_deploy_claude_code)
+    imp_p = sub.add_parser("import-transcript", help="M21: Claude Code 会话 → 观测飞轮分桶")
+    imp_p.add_argument("--transcript", required=True, help="transcript JSONL 路径")
+    imp_p.add_argument("--source", default="claude_code", help="来源运行时标记")
+    imp_p.add_argument("--out", default=None, help="观测分桶输出路径（默认 observed_<日期>.jsonl）")
+    imp_p.set_defaults(func=cmd_import_transcript)
     sub.add_parser("seed", help="将 axioms/ 目录入库为初始公理")
     eval_p = sub.add_parser("evaluate", help="四层验证门评估（真实 LLM）")
     eval_p.add_argument("--genome", help="Genome id（默认取最新）")
@@ -589,6 +637,8 @@ def main(argv: list[str] | None = None) -> int:
         "execute": cmd_execute,
         "longrun": cmd_longrun,
         "eval-hard": cmd_eval_hard,
+        "deploy-claude-code": cmd_deploy_claude_code,
+        "import-transcript": cmd_import_transcript,
     }
     return handlers[args.command](args)
 
