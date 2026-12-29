@@ -453,10 +453,16 @@ def cmd_execute(args: argparse.Namespace) -> int:
         from rsi.decompose.tree_state import TreeStateStore
 
         resume_store = TreeStateStore()
-    executor = TreeExecutor(runner, genome, budget, policy=AperturePolicy(), resume_store=resume_store)
+    executor = TreeExecutor(
+        runner, genome, budget,
+        policy=AperturePolicy(), resume_store=resume_store,
+        fact_sharing=getattr(args, "fact_sharing", False),
+    )
     tree, report = executor.execute(tree)
     if resume_store is not None and report.resumed_ids:
         print(f"断点续跑: 恢复 {len(report.resumed_ids)} 个已验证节点（不调 LLM）")
+    if report.fact_shared_ids:
+        print(f"事实共享: {len(report.fact_shared_ids)} 个节点消费了同层已验证骨架")
 
     print(f"树执行 HumanEval/{args.humaneval_id}（depth={args.depth}，纯推理侧多尺度推理）")
     print("\n== 执行轨迹（自底向上）==")
@@ -628,6 +634,7 @@ def main(argv: list[str] | None = None) -> int:
     exec_p.add_argument("--distill", action="store_true", help="执行经验回流公理库")
     exec_p.add_argument("--shapley", action="store_true", help="M14: 分支级 Shapley 功劳（leave-one-out，写入 genome meta）")
     exec_p.add_argument("--resume", action="store_true", help="M17.1: 断点续跑（已验证节点从磁盘恢复）")
+    exec_p.add_argument("--fact-sharing", action="store_true", help="M19.2: 同层兄弟受控事实共享（验证通过的解法骨架）")
     exec_p.add_argument("--genome", help="用于求解的 Genome id（默认取最新）")
     exec_p.add_argument("--max-tokens", type=int, default=100_000, help="token 预算")
     lr_p = sub.add_parser("longrun", help="P4 长程稳定性压测（连续多轮全链路）")

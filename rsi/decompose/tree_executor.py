@@ -27,6 +27,7 @@ class ExecutionReport:
     usage: list[ContextUsage] = field(default_factory=list)
     verified_ids: list[str] = field(default_factory=list)
     resumed_ids: list[str] = field(default_factory=list)  # M17.1: 从磁盘恢复（未调 LLM）的节点
+    fact_shared_ids: list[str] = field(default_factory=list)  # M19.2: 消费了共享事实的节点
     root_verified: bool = False
 
     @property
@@ -63,11 +64,13 @@ class TreeExecutor:
         budget: IterationBudget,
         policy: AperturePolicy | None = None,
         resume_store: Any = None,
+        fact_sharing: bool = False,
     ):
         self._runner = runner
         self._genome = genome
         self._budget = budget
         self._resume_store = resume_store  # M17.1: TreeStateStore，启用断点续跑
+        self._fact_sharing = fact_sharing  # M19.2: 同层兄弟受控事实共享
         if policy is None:
             # M9/M10：默认注入 genome 携带的演化策略插件（缺失/非法回退内置默认）
             from rsi.decompose.context import load_compress_strategy, load_hint_strategy
@@ -96,6 +99,7 @@ class TreeExecutor:
 
         # 自底向上：最简层先执行
         for level_nodes in reversed(tree.levels_descending_difficulty()):
+            sibling_facts: list[str] = []  # M19.2: 同层已验证事实（验证通过的解法骨架）
             for node in level_nodes:
                 if self._budget.exhausted:
                     return tree, report
@@ -116,6 +120,15 @@ class TreeExecutor:
                 prompt, aperture, truncated = self._policy.build_prompt(
                     node.level, node.task.prompt, child_solutions
                 )
+                if sibling_facts and self._fact_sharing:
+                    # M19.2: 受控事实共享——只注入验证通过的压缩骨架（非全文/非推理过程），
+                    # 语义是"相关变体的可行解法骨架，参考结构勿照抄"（保持信息不对称）
+                    fact_block = "\n".join(f"- {f}" for f in sibling_facts)
+                    prompt = (
+                        f"相关兄弟变体的已验证事实（参考其结构，勿照抄）：\n{fact_block}\n\n"
+                        + prompt
+                    )
+                    report.fact_shared_ids.append(node.task_id)
                 verified = self._solve_node(node, prompt)
                 report.usage.append(
                     ContextUsage(
@@ -133,6 +146,11 @@ class TreeExecutor:
                         report.root_verified = True
                     if self._resume_store is not None and tree_id:
                         self._resume_store.save_node(tree_id, node.task_id, node.solution)
+                    if self._fact_sharing:
+                        # M19.2: 验证成功 → 解法骨架进入同层事实池（后续兄弟可见）
+                        fact = sanitize_child_solution(node.solution)
+                        if fact:
+                            sibling_facts.append(fact[:200])
         return tree, report
 
     # ---------- M12：Shapley leave-one-out 支持 ----------
