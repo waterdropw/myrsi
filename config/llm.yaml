@@ -29,6 +29,7 @@ provider:
     - glm-5.2
     - glm-5.1
     - qwen3.8-max
+    - kimi-k3.1-pro
   model_rpm:                    # 每模型独立 RPM（网关配额不同则各自放宽）
     deepseek-v4.1-flash: 20
     glm-5.3: 20
@@ -36,6 +37,7 @@ provider:
     glm-5.2: 15
     glm-5.1: 15
     qwen3.8-max: 10
+    kimi-k3.1-pro: 15
 
 # 角色分工（见 docs/IMPLEMENTATION_DESIGN.md 3.4 节）
 # 成本优化：变异器/执行用默认模型，评审升级模型时只改这里

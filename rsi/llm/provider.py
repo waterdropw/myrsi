@@ -101,7 +101,7 @@ class LLMProvider:
     openai 协议路径预留，切换时只需新增分支，上层接口不变。
     """
 
-    def __init__(self, config: ProviderConfig, timeout: float = 120.0):
+    def __init__(self, config: ProviderConfig, timeout: float = 60.0):
         if config.protocol != "anthropic":
             raise NotImplementedError(f"暂不支持协议: {config.protocol}（预留 openai 分支）")
         self._config = config
@@ -159,14 +159,11 @@ class LLMProvider:
                     try:
                         resp = self._client.post(self._config.messages_path, json=payload)
                     except httpx.TimeoutException:
-                        # M18：网关挂起（如思考模型长 prompt 挂连接）→ 本模型内短退避重试，
-                        # 重试耗尽视为该模型不可用，failover 换下一个模型
-                        if attempt < self.RETRIES_PER_MODEL - 1:
-                            time.sleep(min(20.0, 3.0 * (2**attempt)))
-                            continue
+                        # M18：网关挂起（思考模型/网关排队对长 prompt 挂连接）——
+                        # 挂起非瞬态，不重试，立即 failover 换下一个模型
                         if self._scheduler:
                             self._scheduler.throttled(m)
-                        break  # 换下一个模型
+                        break
                     last_resp = resp
                     if resp.status_code == 429:
                         # 本模型限流：记入窗口强制 failover；短退避后本模型内再试
