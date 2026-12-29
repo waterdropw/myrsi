@@ -538,3 +538,19 @@ glm-5.3 作为 mutator（6 代 code-only）对比 flash 基线：
 **任务形态**（长 prompt + 严格规格 + 单次产出）对当前模型代际普遍困难。
 M15 的框架产出：思考模型防护（空 text failover + 16384 输出预算）+ mutator-model 覆盖参数。
 
+### M18 异构分工：实验受阻于网关模型稳定性（2026-12-29）
+
+`--role-models`（role=model,role=model 多角色覆盖）已实现并提交。
+异构实验（mutator=glm-5.3 + reviewer=v4-pro / glm-5.3）两次尝试均**卡死**：
+`sample` 调用栈实锤主线程阻塞在 `_ssl read`（网关挂起不响应），非 flash 模型在
+真实 workload（长变异 prompt）下**挂起或空响应**，只有 deepseek-v4.1-flash 稳定。
+
+**框架产出（防御体系三类故障全覆盖）**：
+1. 限流（429）→ RPM 窗口 + failover（M11）
+2. 空响应（思考模型吃满预算）→ 直接换模型（M15）
+3. 挂起（超时）→ 短退避重试后 failover（M18 新增）
+
+**结论**：多模型队列的当前价值 = 容量冗余与故障容错，非 flash 模型暂只适合轻量任务；
+异构分工实验待网关提供稳定非 flash 模型后重跑（CLI 一条命令即可）。
+M19/M20（动态拓扑/组织演化）不受阻塞——它们不依赖非 flash 模型。
+

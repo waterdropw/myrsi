@@ -156,7 +156,17 @@ class LLMProvider:
                 if cache and (hit := self._cache.get(key)) is not None:
                     return hit
                 for attempt in range(self.RETRIES_PER_MODEL):
-                    resp = self._client.post(self._config.messages_path, json=payload)
+                    try:
+                        resp = self._client.post(self._config.messages_path, json=payload)
+                    except httpx.TimeoutException:
+                        # M18：网关挂起（如思考模型长 prompt 挂连接）→ 本模型内短退避重试，
+                        # 重试耗尽视为该模型不可用，failover 换下一个模型
+                        if attempt < self.RETRIES_PER_MODEL - 1:
+                            time.sleep(min(20.0, 3.0 * (2**attempt)))
+                            continue
+                        if self._scheduler:
+                            self._scheduler.throttled(m)
+                        break  # 换下一个模型
                     last_resp = resp
                     if resp.status_code == 429:
                         # 本模型限流：记入窗口强制 failover；短退避后本模型内再试
@@ -173,12 +183,14 @@ class LLMProvider:
                         self._scheduler.record(m)
                     result = resp.json()
                     # M15：思考模型防护——text 为空（预算被 thinking 吃满）视为该模型
-                    # 不胜任本任务，计入 failover 换下一个模型（200 响应不算成功）
+                    # 不胜任本任务，直接 failover 换下一个模型（能力问题非瞬态，不重试）
                     if self._extract_text(result).strip():
                         if cache:
                             self._cache.put(key, result)
                         return result
-                    continue
+                    if self._scheduler:
+                        self._scheduler.throttled(m)
+                    break
             if round_no < 2:
                 time.sleep(self.FAILOVER_WAIT)  # 全队列被限流：全局等待后重排
         (last_resp or httpx.Response(500)).raise_for_status()  # pragma: no cover
