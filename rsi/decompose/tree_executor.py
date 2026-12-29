@@ -35,11 +35,17 @@ class ExecutionReport:
     def n_aperture_downgrades(self) -> int:
         return sum(1 for u in self.usage if u.aperture == "summary")
 
+    @property
+    def coordination_chars(self) -> int:
+        """协调成本（M12，论文附录 E）：hint 注入 = 纯协调开销，与任务 prompt 分列。"""
+        return sum(u.hint_chars for u in self.usage)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "root_verified": self.root_verified,
             "verified_ids": self.verified_ids,
             "total_prompt_chars": self.total_prompt_chars,
+            "coordination_chars": self.coordination_chars,
             "n_aperture_downgrades": self.n_aperture_downgrades,
             "usage": [u.to_dict() for u in self.usage],
         }
@@ -103,6 +109,18 @@ class TreeExecutor:
                     if node.task_id == tree.root_id:
                         report.root_verified = True
         return tree, report
+
+    # ---------- M12：Shapley leave-one-out 支持 ----------
+
+    def rerun_with_hint(
+        self, node: SubProblem, solutions: list[str], budget: IterationBudget
+    ) -> tuple[bool, str]:
+        """用指定子集的兄弟解法重跑一次父层验证（不改动树，供 Shapley 功劳计算）。"""
+        prompt, _aperture, _trunc = self._policy.build_prompt(node.level, node.task.prompt, solutions)
+        probe = SubProblem(level=node.level, task=node.task, parent_id=node.parent_id)
+        verified = self._solve_node(probe, prompt)
+        budget.charge(tokens=len(prompt) // 3, iters=1)
+        return verified, probe.solution
 
     # ---------- 内部 ----------
 

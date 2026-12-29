@@ -213,6 +213,15 @@ def cmd_evolve(args: argparse.Namespace) -> int:
                 "seed_id": seed.id,
                 "generations": args.generations,
                 "pop_size": args.pop_size,
+                # M13 等预算声明：compute-matched 评测协议（论文 §4）
+                "equal_budget": {
+                    "max_tokens_total": args.max_tokens,
+                    "tasks_per_eval": len(tasks),
+                    "pop_size": args.pop_size,
+                    "generations": args.generations,
+                    "code_only": bool(getattr(args, "code_only", False)),
+                    "model_queue": list(cfg.model_queue) if cfg.model_queue else [],
+                },
                 "m4_verdict": {"no_regression": regress_ok, "cost_ok": cost_ok, "cost_delta": cost_delta},
                 "records": [r.to_dict() for r in records],
                 "best": {

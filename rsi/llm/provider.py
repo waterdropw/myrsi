@@ -40,6 +40,8 @@ class ProviderConfig:
     max_output_tokens: int
     temperature: float
     role_models: dict[str, str]
+    model_queue: tuple[str, ...] = ()            # 多模型队列（M11+，failover 轮转）
+    model_rpm: dict[str, int] | None = None      # 每模型独立 RPM 上限
 
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -87,6 +89,8 @@ def load_config(config_path: str | Path = "config/llm.yaml") -> ProviderConfig:
         max_output_tokens=int(prov.get("max_output_tokens", 8192)),
         temperature=float(prov.get("temperature", 1.0)),
         role_models=roles,
+        model_queue=tuple(prov.get("model_queue", []) or []),
+        model_rpm={str(k): int(v) for k, v in (prov.get("model_rpm", {}) or {}).items()},
     )
 
 
@@ -102,6 +106,16 @@ class LLMProvider:
             raise NotImplementedError(f"暂不支持协议: {config.protocol}（预留 openai 分支）")
         self._config = config
         self._cache = DiskCache()
+        from rsi.llm.scheduler import ModelScheduler
+
+        self._scheduler = (
+            ModelScheduler(
+                list(config.model_queue),
+                config.model_rpm,
+            )
+            if config.model_queue
+            else None
+        )
         self._client = httpx.Client(
             base_url=config.base_url,
             headers={
@@ -120,35 +134,50 @@ class LLMProvider:
     RETRYABLE_STATUS: ClassVar[set[int]] = {429, 500, 502, 503, 529}
     MAX_RETRIES: ClassVar[int] = 10
     MAX_BACKOFF_SECONDS: ClassVar[float] = 600.0
+    RETRIES_PER_MODEL: ClassVar[int] = 3          # 单模型内短退避重试次数，仍限流则 failover
+    FAILOVER_WAIT: ClassVar[float] = 30.0         # 全队列耗尽后的全局等待（秒）
 
     def _post_messages(
         self, model: str, messages: list[dict[str, str]], cache: bool = True, **overrides: Any
     ) -> dict:
-        payload: dict[str, Any] = {
-            "model": model,
-            "max_tokens": self._config.max_output_tokens,
-            "temperature": self._config.temperature,
-            "messages": messages,
-            **overrides,
-        }
-        key = request_key(payload)
-        if cache and (hit := self._cache.get(key)) is not None:
-            return hit
-        resp = None
-        for attempt in range(self.MAX_RETRIES):
-            resp = self._client.post(self._config.messages_path, json=payload)
-            if resp.status_code in self.RETRYABLE_STATUS and attempt < self.MAX_RETRIES - 1:
-                # 指数退避（限流/瞬时错误）：×2 间隔递增（3s, 6s, 12s, ...），最多 10 次，
-                # 尊重 Retry-After，单次封顶 600s
-                wait = float(resp.headers.get("retry-after", 0) or 0)
-                time.sleep(min(self.MAX_BACKOFF_SECONDS, max(wait, 3.0 * (2**attempt))))
-                continue
-            resp.raise_for_status()
-            result = resp.json()
-            if cache:
-                self._cache.put(key, result)
-            return result
-        resp.raise_for_status()  # pragma: no cover
+        # 多模型队列（M11+）：按调度器序列 failover 轮转，每模型独立 RPM 限速
+        models = self._scheduler.order(model) if self._scheduler else [model]
+        last_resp: httpx.Response | None = None
+        for round_no in range(3):  # 全队列耗尽后的全局重试轮数
+            for m in models:
+                payload: dict[str, Any] = {
+                    "model": m,
+                    "max_tokens": self._config.max_output_tokens,
+                    "temperature": self._config.temperature,
+                    "messages": messages,
+                    **overrides,
+                }
+                key = request_key(payload)
+                if cache and (hit := self._cache.get(key)) is not None:
+                    return hit
+                for attempt in range(self.RETRIES_PER_MODEL):
+                    resp = self._client.post(self._config.messages_path, json=payload)
+                    last_resp = resp
+                    if resp.status_code == 429:
+                        # 本模型限流：记入窗口强制 failover；短退避后本模型内再试
+                        if self._scheduler:
+                            self._scheduler.throttled(m)
+                        wait = float(resp.headers.get("retry-after", 0) or 0)
+                        time.sleep(min(20.0, max(wait, 3.0 * (2**attempt))))
+                        continue
+                    if resp.status_code in self.RETRYABLE_STATUS and attempt < self.RETRIES_PER_MODEL - 1:
+                        time.sleep(min(20.0, 3.0 * (2**attempt)))
+                        continue
+                    resp.raise_for_status()
+                    if self._scheduler:
+                        self._scheduler.record(m)
+                    result = resp.json()
+                    if cache:
+                        self._cache.put(key, result)
+                    return result
+            if round_no < 2:
+                time.sleep(self.FAILOVER_WAIT)  # 全队列被限流：全局等待后重排
+        (last_resp or httpx.Response(500)).raise_for_status()  # pragma: no cover
         raise AssertionError("unreachable")
 
     @staticmethod

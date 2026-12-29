@@ -62,6 +62,10 @@ class LadderTree:
     def get(self, task_id: str) -> SubProblem | None:
         return self.nodes.get(task_id)
 
+    def children(self, parent_id: str) -> list[SubProblem]:
+        """返回指定父节点的全部子节点（M12 Shapley leave-one-out 依赖）。"""
+        return [n for n in self.nodes.values() if n.parent_id == parent_id]
+
     def levels_descending_difficulty(self) -> list[list[SubProblem]]:
         """按难度从高到低分层返回（level 0 → 最深）。"""
         by_level: dict[int, list[SubProblem]] = {}

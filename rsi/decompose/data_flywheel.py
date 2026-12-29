@@ -38,10 +38,25 @@ class TrajectoryCollector:
         root_task_id: str,
         path: str | Path | None = None,
     ) -> int:
-        """把分解树中全部已验证节点写入轨迹库，返回写入条数。"""
+        """把分解树中全部已验证节点写入轨迹库，返回写入条数。
+
+        M12：附带组级结果标签（root_verified / tree_quality）——论文 7.3：
+        组级结果训练优于个体轮次，供外部 GRPO 管线使用组级 reward。
+        """
+        root = tree.nodes.get(tree.root_id)
+        root_verified = bool(root and root.verified)
+        total = len(tree.nodes)
+        verified_n = sum(1 for n in tree.nodes.values() if n.verified)
+        tree_quality = verified_n / total if total else 0.0
         written = 0
         for node in tree.verified_chain():
-            sample = self._sample(node, genome_id=genome_id, root_task_id=root_task_id)
+            sample = self._sample(
+                node,
+                genome_id=genome_id,
+                root_task_id=root_task_id,
+                root_verified=root_verified,
+                tree_quality=tree_quality,
+            )
             self._append(sample, path)
             written += 1
         return written
@@ -63,7 +78,14 @@ class TrajectoryCollector:
 
     # ---------- 内部 ----------
 
-    def _sample(self, node: SubProblem, genome_id: str, root_task_id: str) -> dict[str, Any]:
+    def _sample(
+        self,
+        node: SubProblem,
+        genome_id: str,
+        root_task_id: str,
+        root_verified: bool = False,
+        tree_quality: float = 0.0,
+    ) -> dict[str, Any]:
         return {
             "task_id": node.task_id,
             "root_task_id": root_task_id,
@@ -74,6 +96,8 @@ class TrajectoryCollector:
             "verified": node.verified,
             "genome_id": genome_id,
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "root_verified": root_verified,
+            "tree_quality": round(tree_quality, 4),
         }
 
     def _append(self, sample: dict[str, Any], path: str | Path | None) -> None:
