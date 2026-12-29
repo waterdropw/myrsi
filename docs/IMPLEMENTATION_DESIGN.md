@@ -602,3 +602,24 @@ hard subset（有区分度——能测出退化与改进）；报告落盘 runs/
 筛选逻辑（build_hard_subset）+ 加载（load_hard_subset 缺失安全降级）+ CLI 三件套，164 单测全绿。
 **待办**：对全量 164 题跑一次真实筛选（约 10 分钟），得到实际 hard 题量与分布。
 
+### M21 生产环境回流桥（2026-12-29）——双向闭环打通
+
+**动机**：M16 完成后审查发现，既有待办都不解决"Claude Code 双向闭环"的回流断点
+（工厂→CC 部署可通，CC 使用数据无机制流回飞轮）——真实使用数据是未来一切演化
+（含 GRPO 编译）的原料，杠杆高于 M19/M20。
+
+**实现（三个组件 + CLI）**：
+1. `ClaudeCodeDeployer`（rsi/deploy/claude_code.py）：genome → .claude/skills/
+   （SKILL.md frontmatter）+ CLAUDE.md 幂等标记块（用户手写内容保留）+
+   STRATEGIES CLI 脚本化；`rsi deploy-claude-code`
+2. `TranscriptImporter`（rsi/verify/observed.py）：CC 会话 JSONL → 观测轨迹样本
+   （user/assistant 对，坏行安全跳过）；`rsi import-transcript`
+3. `ObservedFlywheel`：observed_*.jsonl 物理隔离分桶——样本强制
+   `verified=False + bucket=observed`，绝不混入门验证主飞轮（继承防污染原则）
+
+**实测**：真实部署冒烟通过（coding/python/strategies 三 skill 落位 + CLAUDE.md 更新）；
+6 个新单测（幂等部署/防污染强制改写/物理隔离/坏行安全），169 全绿。
+
+**闭环状态**：工厂→CC 部署 ✅ + CC→飞轮回流 ✅ = **双向闭环打通**。
+观测轨迹（unverified 弱标签）与门验证轨迹分桶训练——GRPO 管线的原料从此含真实使用数据。
+
