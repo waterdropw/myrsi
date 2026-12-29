@@ -521,3 +521,20 @@ M11 三项改动已落地：① HOF 质量 tiebreak（total 平局按 l3_audit �
 **基础设施成果**：多模型 failover 使实验吞吐提升 3~5 倍（E2 从 20~40 分钟 → 7 分钟）；
 等预算声明进入所有实验 JSON；M12 Shapley/组级标签/协调成本全部落地并经 147 单测验证。
 
+### M15 强模型 mutator 复测（2026-12-29，runs/m15_glm53.log）
+
+glm-5.3 作为 mutator（6 代 code-only）对比 flash 基线：
+
+| 指标 | flash 基线 | glm-5.3 |
+|---|---|---|
+| 文本变异质量（mutate/expand avg_reward） | -0.54 ~ -0.61 | **-0.25 ~ -0.30（翻倍改善）** |
+| 子代 mean_total 区间 | 0.63 ~ 0.93 | 0.77 ~ 0.91（更稳） |
+| rewrite_code applied | 3 次（修复循环） | **0 次（updates=0，一次规格自检都没过）** |
+| quality 突破 0.838 | 否 | 否 |
+| HOF | 0.931 不回退 | 0.931 不回退 |
+
+**分层结论**：更强模型在**文本层立即兑现**（变异质量翻倍改善）；但在**代码层完全不出活**
+（rewrite_code 零 applied）——代码变异的 headroom 瓶颈不是"模型不够强"，而是
+**任务形态**（长 prompt + 严格规格 + 单次产出）对当前模型代际普遍困难。
+M15 的框架产出：思考模型防护（空 text failover + 16384 输出预算）+ mutator-model 覆盖参数。
+

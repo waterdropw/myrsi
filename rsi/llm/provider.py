@@ -172,9 +172,13 @@ class LLMProvider:
                     if self._scheduler:
                         self._scheduler.record(m)
                     result = resp.json()
-                    if cache:
-                        self._cache.put(key, result)
-                    return result
+                    # M15：思考模型防护——text 为空（预算被 thinking 吃满）视为该模型
+                    # 不胜任本任务，计入 failover 换下一个模型（200 响应不算成功）
+                    if self._extract_text(result).strip():
+                        if cache:
+                            self._cache.put(key, result)
+                        return result
+                    continue
             if round_no < 2:
                 time.sleep(self.FAILOVER_WAIT)  # 全队列被限流：全局等待后重排
         (last_resp or httpx.Response(500)).raise_for_status()  # pragma: no cover

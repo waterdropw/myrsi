@@ -17,7 +17,8 @@ provider:
   messages_path: v1/messages
 
   # 运行时参数（对应 CLAUDE_CODE_MAX_OUTPUT_TOKENS，按需调小以省预算）
-  max_output_tokens: 8192
+  # M15: 16384——思考模型（v4-pro 等）thinking 块占用输出预算，需更大上限
+  max_output_tokens: 16384
   temperature: 1.0
 
   # 多模型队列（M11+）：主模型限流时按序 failover 轮转，每模型 RPM 独立限速

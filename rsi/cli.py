@@ -131,6 +131,12 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
 def cmd_evolve(args: argparse.Namespace) -> int:
     store = AxiomStore(Path("axioms/.rsi-store"))
     cfg = load_config()
+    if getattr(args, "mutator_model", None):
+        # M15：换强模型复测 headroom——mutator 主模型覆盖（其余角色不变）
+        from dataclasses import replace
+
+        cfg = replace(cfg, role_models={**cfg.role_models, "mutator": args.mutator_model})
+        print(f"模式: mutator 主模型覆盖 → {args.mutator_model}")
     provider = LLMProvider(cfg)
     runner = HarnessRunner(provider)
     gate = VerificationGate(runner)
@@ -477,6 +483,7 @@ def main(argv: list[str] | None = None) -> int:
     evo_p.add_argument("--retries", type=int, default=2, help="自修复最大重试次数")
     evo_p.add_argument("--code-only", action="store_true", help="策略纯化模式：仅 rewrite_code 变异")
     evo_p.add_argument("--holdout", type=int, default=0, metavar="N", help="尾部 N 题作 hold-out（不入演化循环，仅泛化验证）")
+    evo_p.add_argument("--mutator-model", metavar="MODEL", help="M15: 覆盖 mutator 主模型（headroom 复测）")
     decomp_p = sub.add_parser("decompose", help="LADDER 递归分解 + 数据飞轮（M6）")
     decomp_p.add_argument("--humaneval-id", type=int, required=True, help="HumanEval 绝对题号")
     decomp_p.add_argument("--depth", type=int, default=3, help="分解层数（含原任务共 depth+1 层）")
