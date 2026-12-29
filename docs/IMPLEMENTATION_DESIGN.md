@@ -594,3 +594,11 @@ mutator 实际退化为 flash 兑底（变异多样性下降，表现为多次 n
 **与 M17.1 组合**：断点续跑（节点级）+ 仓库上下文（文件级）——
 真实项目递归探索的两级缓存闭环建成。
 
+### M16 hard subset 筛选（2026-12-29）
+
+`rsi eval-hard --humaneval 164 --attempts 2`：逐题 N 次求解，通过率 < 100% 的题入选
+hard subset（有区分度——能测出退化与改进）；报告落盘 runs/hard_subset.json（含逐题通过率）。
+`evolve --hard-subset` 直接加载该任务集——回归层从"恒 1.0 无区分度"变为真实信号。
+筛选逻辑（build_hard_subset）+ 加载（load_hard_subset 缺失安全降级）+ CLI 三件套，164 单测全绿。
+**待办**：对全量 164 题跑一次真实筛选（约 10 分钟），得到实际 hard 题量与分布。
+
