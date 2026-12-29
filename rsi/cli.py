@@ -42,6 +42,13 @@ def _load_eval_tasks(args: argparse.Namespace):
         return load_humaneval_tasks(limit=args.humaneval, offset=args.humaneval_offset)
     return load_tasks(limit=None if args.full else args.tasks)
 
+
+def _split_holdout(tasks: list, holdout: int) -> tuple[list, list]:
+    """M14：验证集分离——尾部 N 题作为 hold-out（独立泛化验证），不入演化循环。"""
+    if holdout <= 0 or len(tasks) <= holdout + 1:
+        return tasks, []
+    return tasks[:-holdout], tasks[-holdout:]
+
 SEED_AXIOMS_DIR = Path("axioms")
 
 
@@ -143,11 +150,23 @@ def cmd_evolve(args: argparse.Namespace) -> int:
         print("错误: 公理库为空，请先执行 rsi seed", file=sys.stderr)
         return 1
     seed = store.load(args.genome or genome_ids[-1])
-    tasks = _load_eval_tasks(args)
+    tasks_all = _load_eval_tasks(args)
+    tasks, holdout_tasks = _split_holdout(tasks_all, getattr(args, "holdout", 0))
+    if holdout_tasks:
+        # M14：验证集分离——hold-out 不入演化循环，仅用于冠军独立泛化验证
+        print(
+            f"模式: hold-out 验证集分离（演化用 {len(tasks)} 题，独立泛化验证 {len(holdout_tasks)} 题）"
+        )
+    # M14：消费历史 Shapley 分支功劳（execute --shapley 写入 meta）作为 expand 先验
+    seed_credits = seed.meta.get("branch_credits")
 
     max_iters = args.generations * args.pop_size * (len(tasks) * 2 + 8) + 100
     budget = IterationBudget(max_iters=max_iters, max_tokens=args.max_tokens, timeout_seconds=7200)
     loop = OuterLoop(engine, gate, hof, inner=inner)
+    evolver = loop.rule_evolver
+    if seed_credits and evolver:
+        mean = evolver.update_from_credits(seed_credits)
+        print(f"模式: 消费历史分支功劳（均值 {mean:+.2f} → expand 先验更新）")
     print(
         f"演化启动: seed={seed.id} generations={args.generations} pop={args.pop_size} "
         f"tasks={len(tasks)} inner_repair={bool(inner)}"
@@ -189,6 +208,16 @@ def cmd_evolve(args: argparse.Namespace) -> int:
         f"  [成本效率]   基线 {baseline_cost:.0f} tokens/个体 → 冠军 {best.cost_tokens if best else 0} "
         f"（{cost_delta:+.1%}）→ {'✅ 达标' if cost_ok else '❌ 成本退化'}"
     )
+
+    # M14：hold-out 独立泛化验证（冠军不入演化循环的题上的表现）
+    holdout_rate = None
+    if holdout_tasks and best is not None:
+        _, holdout_score = runner.run_tasks(best, holdout_tasks, concurrency=args.concurrency)
+        holdout_rate = holdout_score
+        print(
+            f"  [hold-out]   冠军在 {len(holdout_tasks)} 道独立验证题上通过率="
+            f"{holdout_score:.3f} → {'✅ 泛化成立' if holdout_score >= 0.99 else '⚠️ 泛化不足'}"
+        )
     if loop.rule_evolver is not None:
         print("\n== 规则权重元演化（M5）==")
         for name, s in loop.rule_evolver.summary().items():
@@ -220,6 +249,8 @@ def cmd_evolve(args: argparse.Namespace) -> int:
                     "pop_size": args.pop_size,
                     "generations": args.generations,
                     "code_only": bool(getattr(args, "code_only", False)),
+                    "holdout_tasks": len(holdout_tasks),
+                    "holdout_pass_rate": holdout_rate,
                     "model_queue": list(cfg.model_queue) if cfg.model_queue else [],
                 },
                 "m4_verdict": {"no_regression": regress_ok, "cost_ok": cost_ok, "cost_delta": cost_delta},
@@ -337,6 +368,23 @@ def cmd_execute(args: argparse.Namespace) -> int:
     written = collector.add_from_tree(tree, genome_id=genome.id, root_task_id=task.id)
     print(f"\n== 数据飞轮 ==\n  已验证轨迹入库: {written} 条 → {collector.latest_path}")
 
+    if args.shapley and report.root_verified:
+        # M14：分支级 Shapley 功劳（leave-one-out）→ 存入 genome.meta 供 M5 消费
+        from rsi.loop.shapley_credit import tree_branch_credits
+
+        reports = tree_branch_credits(tree, executor, budget)
+        merged: dict[str, float] = {}
+        for pid, rep in reports.items():
+            for cid, v in rep.credits.items():
+                merged[cid] = v
+            print(f"\n== Shapley 分支功劳（父节点 {pid}）==")
+            for cid, v in sorted(rep.credits.items(), key=lambda x: -x[1]):
+                print(f"  {cid}: {v:+.1f}  (剔除重跑 {rep.n_evaluations} 次)")
+        if merged:
+            genome.meta["branch_credits"] = merged
+            lineage = store.save(genome, message=f"shapley credits {task.id} branches={len(merged)}")
+            print(f"  功劳已写入公理库 genome meta: commit={lineage[:8]}（M5 evolve 时消费）")
+
     if args.distill and tree.verified_chain():
         skill = distill_skill_text(tree, task.id)
         skill_file = next((p for p in sorted(genome.files) if p.startswith("SKILLS/")), None)
@@ -428,6 +476,7 @@ def main(argv: list[str] | None = None) -> int:
     evo_p.add_argument("--inner-repair", action="store_true", help="启用 InnerLoop 自修复")
     evo_p.add_argument("--retries", type=int, default=2, help="自修复最大重试次数")
     evo_p.add_argument("--code-only", action="store_true", help="策略纯化模式：仅 rewrite_code 变异")
+    evo_p.add_argument("--holdout", type=int, default=0, metavar="N", help="尾部 N 题作 hold-out（不入演化循环，仅泛化验证）")
     decomp_p = sub.add_parser("decompose", help="LADDER 递归分解 + 数据飞轮（M6）")
     decomp_p.add_argument("--humaneval-id", type=int, required=True, help="HumanEval 绝对题号")
     decomp_p.add_argument("--depth", type=int, default=3, help="分解层数（含原任务共 depth+1 层）")
@@ -441,6 +490,7 @@ def main(argv: list[str] | None = None) -> int:
     exec_p.add_argument("--humaneval-id", type=int, required=True, help="HumanEval 绝对题号")
     exec_p.add_argument("--depth", type=int, default=3, help="分解层数")
     exec_p.add_argument("--distill", action="store_true", help="执行经验回流公理库")
+    exec_p.add_argument("--shapley", action="store_true", help="M14: 分支级 Shapley 功劳（leave-one-out，写入 genome meta）")
     exec_p.add_argument("--genome", help="用于求解的 Genome id（默认取最新）")
     exec_p.add_argument("--max-tokens", type=int, default=100_000, help="token 预算")
     lr_p = sub.add_parser("longrun", help="P4 长程稳定性压测（连续多轮全链路）")

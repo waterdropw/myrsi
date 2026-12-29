@@ -50,6 +50,20 @@ class RuleWeightEvolver:
         stat.updates += 1
         stat.reward_sum += reward
 
+    def update_from_credits(
+        self, credits: dict[str, float], rule: str = "expand"
+    ) -> float:
+        """M14：分支级 Shapley 功劳 → 规则奖励（论文 §4.3）。
+
+        将 leave-one-out 边际贡献的均值作为该规则的奖励信号（归因于生成
+        兄弟分支的算子，默认 expand）。返回实际施加的均值奖励。
+        """
+        if not credits:
+            return 0.0
+        mean = sum(credits.values()) / len(credits)
+        self.update(rule, mean)
+        return mean
+
     def effective_weights(self) -> dict[str, float]:
         """归一化后的有效权重（基础权重 × 乘性因子，和为 1）。"""
         raw = {
