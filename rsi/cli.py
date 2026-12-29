@@ -39,7 +39,23 @@ from rsi.verify.tasks import load_tasks
 
 
 def _load_eval_tasks(args: argparse.Namespace):
-    """按 --humaneval 参数选择评测集：HumanEval 子集或内置 toy 任务。"""
+    """按 --dataset/--humaneval 参数选择评测集：MBPP+/LCB/SWE-bench/HumanEval/toy。"""
+    dataset = getattr(args, "dataset", None)
+    if dataset and dataset != "humaneval":
+        source = getattr(args, "dataset_path", None)
+        if dataset == "mbpp":
+            from rsi.verify.mbpp import load_mbpp_tasks
+
+            return load_mbpp_tasks(limit=args.tasks, offset=args.dataset_offset, source_path=source)
+        if dataset == "lcb":
+            from rsi.verify.livecodebench import load_lcb_tasks
+
+            return load_lcb_tasks(limit=args.tasks, offset=args.dataset_offset, source_path=source)
+        if dataset == "swebench":
+            from rsi.verify.swebench import load_swebench_tasks
+
+            return load_swebench_tasks(limit=args.tasks, offset=args.dataset_offset, source_path=source)
+        raise ValueError(f"未知数据集: {dataset}（支持 mbpp/lcb/swebench/humaneval）")
     if args.humaneval:
         return load_humaneval_tasks(limit=args.humaneval, offset=args.humaneval_offset)
     return load_tasks(limit=None if args.full else args.tasks)
@@ -610,6 +626,9 @@ def main(argv: list[str] | None = None) -> int:
     eval_p.add_argument("--tasks", type=int, default=3, help="评估任务数（默认 3）")
     eval_p.add_argument("--humaneval", type=int, metavar="N", help="改用 HumanEval 前 N 题作为评测集")
     eval_p.add_argument("--humaneval-offset", type=int, default=0, help="HumanEval 起始题号偏移")
+    eval_p.add_argument("--dataset", choices=["mbpp", "lcb", "swebench", "humaneval"], help="M22 数据接入: 评测集选择")
+    eval_p.add_argument("--dataset-path", default=None, help="本地数据集文件（JSONL/JSON）")
+    eval_p.add_argument("--dataset-offset", type=int, default=0, help="数据集起始偏移")
     eval_p.add_argument("--concurrency", type=int, default=1, help="并行评估线程数")
     eval_p.add_argument("--full", action="store_true", help="运行全部任务")
     evo_p = sub.add_parser("evolve", help="种群演化（真实 LLM，消耗预算）")
@@ -623,6 +642,9 @@ def main(argv: list[str] | None = None) -> int:
     evo_p.add_argument("--genome", help="起始 Genome id（默认取最新）")
     evo_p.add_argument("--seed", type=int, default=42, help="随机种子")
     evo_p.add_argument("--max-tokens", type=int, default=200_000, help="token 预算上限")
+    evo_p.add_argument("--dataset", choices=["mbpp", "lcb", "swebench", "humaneval"], help="M22 数据接入: 评测集选择")
+    evo_p.add_argument("--dataset-path", default=None, help="本地数据集文件（JSONL/JSON）")
+    evo_p.add_argument("--dataset-offset", type=int, default=0, help="数据集起始偏移")
     evo_p.add_argument("--splice", action="store_true", help="启用 splice 交叉")
     evo_p.add_argument("--inner-repair", action="store_true", help="启用 InnerLoop 自修复")
     evo_p.add_argument("--retries", type=int, default=2, help="自修复最大重试次数")
@@ -658,6 +680,9 @@ def main(argv: list[str] | None = None) -> int:
     exec_p.add_argument("--max-nodes", type=int, default=16, help="分解树节点上限")
     exec_p.add_argument("--genome", help="用于求解的 Genome id（默认取最新）")
     exec_p.add_argument("--max-tokens", type=int, default=100_000, help="token 预算")
+    exec_p.add_argument("--dataset", choices=["mbpp", "lcb", "swebench", "humaneval"], help="M22 数据接入: 评测集选择")
+    exec_p.add_argument("--dataset-path", default=None, help="本地数据集文件（JSONL/JSON）")
+    exec_p.add_argument("--dataset-offset", type=int, default=0, help="数据集起始偏移")
     lr_p = sub.add_parser("longrun", help="P4 长程稳定性压测（连续多轮全链路）")
     lr_p.add_argument("--rounds", type=int, default=3, help="压测轮数")
     lr_p.add_argument("--humaneval", type=int, default=5, help="每轮评估的 HumanEval 题数")
