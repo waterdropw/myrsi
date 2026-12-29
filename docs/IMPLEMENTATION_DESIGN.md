@@ -748,3 +748,23 @@ POOL = 基因（可突变：新增/删除/修改条目）
 **分工性质升级**：从"种类固定+数量动态"（半自组织）→
 **词汇表开放+数量动态+表达保护**（自发动态定义分工的完整机制）。
 
+### 全机制组合实测（2026-12-29，runs/m20_full_execute.log）
+
+hard 题 HumanEval/121（基线 0% 档），全机制开关同开：
+
+```text
+execute --depth 3 --branching 2 --credit-driven --fact-sharing --tier-routing
+```
+
+```text
+✅ credit 驱动拓扑: 无历史功劳 → 均匀轮换回退（首次运行符合预期）
+✅ 分支生成: 4 个 L3 变体（不同策略 id: odd-single-element/relaxed/small_list/easy）
+✅ 受控事实共享: 4 个节点消费同层已验证骨架（fact_shared_ids 观测）
+✅ 档位路由: L0/L1=heavy 中层=main L3=light（Claude Code 分级语义生效）
+✅ 根节点验证通过（难题整树收敛）
+✅ 8 条 verified 轨迹入库（飞轮积累）
+```
+
+**结论**：M19/M20 全机制组合在 hard 题上整树收敛——机制栈（功劳拓扑 +
+事实共享 + 档位路由 + 断点续跑）实战验证通过，轨迹开始积累（M22 编译原料）。
+
