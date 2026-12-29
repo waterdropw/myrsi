@@ -31,6 +31,7 @@ from rsi.loop.inner_loop import SelfRepairLoop
 from rsi.loop.longrun import LongRunHarness
 from rsi.loop.outer_loop import OuterLoop
 from rsi.verify.gate import VerificationGate
+from rsi.verify.hard_subset import build_hard_subset, load_hard_subset
 from rsi.verify.harness_runner import HarnessRunner
 from rsi.verify.humaneval import load_humaneval_tasks
 from rsi.verify.tasks import load_tasks
@@ -70,6 +71,36 @@ def cmd_ping(_args: argparse.Namespace) -> int:
     provider = LLMProvider(load_config())
     reply = provider.complete("small_fast", "回复两个字符：OK")
     print(f"连通性 OK，模型回复: {reply.strip()[:50]!r}")
+    return 0
+
+
+def cmd_eval_hard(args: argparse.Namespace) -> int:
+    """M16：筛选 hard subset——逐题 N 次求解，通过率 < 100% 的题入选（有区分度）。"""
+    cfg = load_config()
+    provider = LLMProvider(cfg)
+    runner = HarnessRunner(provider)
+    store = AxiomStore(Path("axioms/.rsi-store"))
+    genome_ids = store.list_ids()
+    if not genome_ids:
+        print("错误: 公理库为空，请先执行 rsi seed", file=sys.stderr)
+        return 1
+    genome = store.load(args.genome or genome_ids[-1])
+    tasks = load_humaneval_tasks(limit=args.humaneval, offset=args.humaneval_offset)
+    print(
+        f"== M16 hard subset 筛选 ==\n"
+        f"  题量: {len(tasks)}  尝试/题: {args.attempts}  基线 genome: {genome.id}"
+    )
+    report = build_hard_subset(
+        runner, genome, tasks, attempts=args.attempts,
+        concurrency=args.concurrency, out_path=args.out,
+    )
+    print(
+        f"  hard 题: {report['hard_count']}/{report['total_tasks']} "
+        f"（通过率 < 100% 入选）→ 已存 {args.out}"
+    )
+    for tid, rate in sorted(report["pass_rates"].items(), key=lambda x: x[1]):
+        if rate < 1.0:
+            print(f"    {tid}: {rate:.0%}")
     return 0
 
 
@@ -166,6 +197,14 @@ def cmd_evolve(args: argparse.Namespace) -> int:
         return 1
     seed = store.load(args.genome or genome_ids[-1])
     tasks_all = _load_eval_tasks(args)
+    if getattr(args, "hard_subset", False):
+        # M16：hard subset 任务集——只保留基线通过率 < 100% 的题（有区分度）
+        hard_ids = set(load_hard_subset())
+        if not hard_ids:
+            print("错误: runs/hard_subset.json 缺失或为空，请先运行 rsi eval-hard", file=sys.stderr)
+            return 1
+        tasks_all = [t for t in tasks_all if t.id in hard_ids]
+        print(f"模式: hard subset 任务集（{len(tasks_all)} 题，基线通过率 < 100%）")
     tasks, holdout_tasks = _split_holdout(tasks_all, getattr(args, "holdout", 0))
     if holdout_tasks:
         # M14：验证集分离——hold-out 不入演化循环，仅用于冠军独立泛化验证
@@ -476,6 +515,14 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("info", help="打印 LLM 配置摘要")
     sub.add_parser("ping", help="LLM 连通性冒烟")
+    hard_p = sub.add_parser("eval-hard", help="M16: 筛选 hard subset（逐题 N 次求解，通过率 < 100% 入选）")
+    hard_p.add_argument("--humaneval", type=int, default=164, metavar="N", help="筛选题量（默认全量 164）")
+    hard_p.add_argument("--humaneval-offset", type=int, default=0, help="题号偏移")
+    hard_p.add_argument("--attempts", type=int, default=2, help="每题尝试次数（默认 2）")
+    hard_p.add_argument("--concurrency", type=int, default=4, help="并行度")
+    hard_p.add_argument("--genome", help="基线 Genome id（默认取最新）")
+    hard_p.add_argument("--out", default="runs/hard_subset.json", help="输出路径")
+    hard_p.set_defaults(func=cmd_eval_hard)
     sub.add_parser("seed", help="将 axioms/ 目录入库为初始公理")
     eval_p = sub.add_parser("evaluate", help="四层验证门评估（真实 LLM）")
     eval_p.add_argument("--genome", help="Genome id（默认取最新）")
@@ -506,6 +553,7 @@ def main(argv: list[str] | None = None) -> int:
         metavar="SPEC",
         help="M18: 异构分工多角色覆盖（格式 role=model,role=model，优先于 --mutator-model）",
     )
+    evo_p.add_argument("--hard-subset", action="store_true", help="M16: 使用 hard subset 任务集（需先 rsi eval-hard）")
     decomp_p = sub.add_parser("decompose", help="LADDER 递归分解 + 数据飞轮（M6）")
     decomp_p.add_argument("--humaneval-id", type=int, required=True, help="HumanEval 绝对题号")
     decomp_p.add_argument("--depth", type=int, default=3, help="分解层数（含原任务共 depth+1 层）")
