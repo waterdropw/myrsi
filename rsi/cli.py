@@ -131,12 +131,21 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
 def cmd_evolve(args: argparse.Namespace) -> int:
     store = AxiomStore(Path("axioms/.rsi-store"))
     cfg = load_config()
+    overrides = {}
     if getattr(args, "mutator_model", None):
         # M15：换强模型复测 headroom——mutator 主模型覆盖（其余角色不变）
+        overrides["mutator"] = args.mutator_model
+    if getattr(args, "role_models", None):
+        # M18：异构分工——多角色模型覆盖（格式 role=model,role=model）
+        for pair in args.role_models.split(","):
+            role, _, model = pair.strip().partition("=")
+            if role and model:
+                overrides[role.strip()] = model.strip()
+    if overrides:
         from dataclasses import replace
 
-        cfg = replace(cfg, role_models={**cfg.role_models, "mutator": args.mutator_model})
-        print(f"模式: mutator 主模型覆盖 → {args.mutator_model}")
+        cfg = replace(cfg, role_models={**cfg.role_models, **overrides})
+        print("模式: 角色模型覆盖 → " + ", ".join(f"{k}={v}" for k, v in overrides.items()))
     provider = LLMProvider(cfg)
     runner = HarnessRunner(provider)
     gate = VerificationGate(runner)
@@ -484,6 +493,11 @@ def main(argv: list[str] | None = None) -> int:
     evo_p.add_argument("--code-only", action="store_true", help="策略纯化模式：仅 rewrite_code 变异")
     evo_p.add_argument("--holdout", type=int, default=0, metavar="N", help="尾部 N 题作 hold-out（不入演化循环，仅泛化验证）")
     evo_p.add_argument("--mutator-model", metavar="MODEL", help="M15: 覆盖 mutator 主模型（headroom 复测）")
+    evo_p.add_argument(
+        "--role-models",
+        metavar="SPEC",
+        help="M18: 异构分工多角色覆盖（格式 role=model,role=model，优先于 --mutator-model）",
+    )
     decomp_p = sub.add_parser("decompose", help="LADDER 递归分解 + 数据飞轮（M6）")
     decomp_p.add_argument("--humaneval-id", type=int, required=True, help="HumanEval 绝对题号")
     decomp_p.add_argument("--depth", type=int, default=3, help="分解层数（含原任务共 depth+1 层）")
