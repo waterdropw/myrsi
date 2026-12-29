@@ -15,6 +15,7 @@ from rsi.core.budget import IterationBudget
 from rsi.core.genome import Genome
 from rsi.decompose.context import AperturePolicy, ContextUsage, sanitize_child_solution
 from rsi.decompose.ladder import LadderTree, SubProblem
+from rsi.decompose.tree_state import tree_id_for
 from rsi.verify.harness_runner import HarnessRunner
 from rsi.verify.tasks import Task
 
@@ -25,6 +26,7 @@ class ExecutionReport:
 
     usage: list[ContextUsage] = field(default_factory=list)
     verified_ids: list[str] = field(default_factory=list)
+    resumed_ids: list[str] = field(default_factory=list)  # M17.1: 从磁盘恢复（未调 LLM）的节点
     root_verified: bool = False
 
     @property
@@ -60,10 +62,12 @@ class TreeExecutor:
         genome: Genome,
         budget: IterationBudget,
         policy: AperturePolicy | None = None,
+        resume_store: Any = None,
     ):
         self._runner = runner
         self._genome = genome
         self._budget = budget
+        self._resume_store = resume_store  # M17.1: TreeStateStore，启用断点续跑
         if policy is None:
             # M9/M10：默认注入 genome 携带的演化策略插件（缺失/非法回退内置默认）
             from rsi.decompose.context import load_compress_strategy, load_hint_strategy
@@ -75,7 +79,16 @@ class TreeExecutor:
         self._policy = policy
 
     def execute(self, tree: LadderTree) -> tuple[LadderTree, ExecutionReport]:
-        """执行整棵树（原地更新节点验证状态与解法），返回 (tree, report)。"""
+        """执行整棵树（原地更新节点验证状态与解法），返回 (tree, report)。
+
+        M17.1: 启用 resume_store 时，已验证节点从磁盘恢复（不再调 LLM），
+        新验证成功的节点立即落盘——中断重启后只补未完成部分。
+        """
+        tree_id = None
+        stored: dict[str, dict[str, Any]] = {}
+        if self._resume_store is not None:
+            tree_id = tree_id_for(tree.nodes[tree.root_id].task.prompt)
+            stored = self._resume_store.load(tree_id)
         report = ExecutionReport()
         by_parent: dict[str | None, list[SubProblem]] = {}
         for node in tree.nodes.values():
@@ -86,6 +99,16 @@ class TreeExecutor:
             for node in level_nodes:
                 if self._budget.exhausted:
                     return tree, report
+                # M17.1: 断点续跑——已验证节点从磁盘恢复，不调 LLM
+                saved = stored.get(node.task_id)
+                if saved and saved.get("verified") and saved.get("solution"):
+                    node.solution = saved["solution"]
+                    node.verified = True
+                    report.verified_ids.append(node.task_id)
+                    if node.task_id == tree.root_id:
+                        report.root_verified = True
+                    report.resumed_ids.append(node.task_id)
+                    continue
                 children = by_parent.get(node.task_id, [])
                 child_solutions = [
                     s for s in (sanitize_child_solution(c.solution) for c in children) if s
@@ -108,6 +131,8 @@ class TreeExecutor:
                     report.verified_ids.append(node.task_id)
                     if node.task_id == tree.root_id:
                         report.root_verified = True
+                    if self._resume_store is not None and tree_id:
+                        self._resume_store.save_node(tree_id, node.task_id, node.solution)
         return tree, report
 
     # ---------- M12：Shapley leave-one-out 支持 ----------
