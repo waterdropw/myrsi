@@ -588,6 +588,7 @@ def main(argv: list[str] | None = None) -> int:
         "decompose": cmd_decompose,
         "execute": cmd_execute,
         "longrun": cmd_longrun,
+        "eval-hard": cmd_eval_hard,
     }
     return handlers[args.command](args)
 
