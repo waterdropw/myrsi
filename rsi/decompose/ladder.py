@@ -176,15 +176,26 @@ class LadderDecomposer:
     def _strategy_plan(
         self, branching: int, credit_prior: dict[str, float] | None
     ) -> tuple[list[int], dict[int, int]]:
-        """M19.1: 由历史功劳计算策略执行顺序与各策略分支配额。
+        """M19.1+M20: 组织策略由 genome 决定（STRATEGIES/branching.py 可演化）。
 
-        无功劳数据 → 均匀轮换（旧版行为：兄弟总数 = branching）。
-        有功劳 → 功劳降序排列，总预算按功劳线性分配（最大余额法，总和恒 = branching）；
-        功劳极低的策略配额可为 0（被动态拓扑裁剪——低功劳不占预算）。
-        返回 (策略索引顺序, {策略索引: 配额})。
+        genome 携带 branching.py 且输出合规 → 用演化产物分配配额；
+        非法输出（预算不守恒/负值/炸异常）→ 回退内置实现（保底）；
+        无 genome/无文件 → 内置线性分配（与 M19.1 一致）。
         """
         n = len(_SIMPLIFY_STRATEGIES)
         total = max(1, branching)
+        # M20: 优先演化产物
+        evolved = self._load_branching_strategy()
+        if evolved is not None:
+            try:
+                raw = evolved(total, credit_prior)
+                pairs = [(int(k), int(v)) for k, v in raw.items()]
+                if sum(v for _, v in pairs) == total and all(v >= 0 for _, v in pairs):
+                    quota = dict(pairs)
+                    order = sorted(range(n), key=lambda i: -quota.get(i, 0))
+                    return order, {i: quota.get(i, 0) for i in range(n)}
+            except Exception:  # noqa: BLE001, S110 违规/异常 → 保底内置
+                pass
         if not credit_prior:
             base, extra = divmod(total, n)
             quota = {i: base + (1 if i < extra else 0) for i in range(n)}
@@ -213,6 +224,21 @@ class LadderDecomposer:
             quota[i] += 1
         order = sorted(range(n), key=lambda i: -means[i])
         return order, quota
+
+    def _load_branching_strategy(self):
+        """M20: 从 genome 动态加载组织策略（STRATEGIES/branching.py）。"""
+        if self._genome is None:
+            return None
+        src = self._genome.files.get("STRATEGIES/branching.py")
+        if not src:
+            return None
+        try:
+            namespace: dict[str, Any] = {}
+            exec(compile(src, "STRATEGIES/branching.py", "exec"), namespace)  # noqa: S102 沙盒内容受 L0 白名单约束
+            fn = namespace.get("allocate_branches")
+            return fn if callable(fn) else None
+        except Exception:  # noqa: BLE001
+            return None
 
     def _make_variant(
         self, task: Task, level: int, root_id: str, strategy_index: int = 0

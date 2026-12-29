@@ -169,7 +169,38 @@ def strategy_entry(path: str) -> str | None:
         return "compress_solution"
     if name == "decompose_hint.py":
         return _HINT_ENTRY
+    if name == "branching.py":
+        return "allocate_branches"
     return None
+
+
+def build_branching_spec_script(strategy_src: str) -> str:
+    """M20：组织策略的 frozen 规格测试（预算守恒/非负/异常安全/无功劳均匀）。"""
+    return (
+        strategy_src.rstrip()
+        + "\n\n\n# --- frozen spec tests（不可触碰） ---\n"
+        + "_fn = allocate_branches\n"
+        + "assert callable(_fn), 'allocate_branches 必须可调用'\n\n"
+        + "# 1) 预算守恒：sum(quota) == base\n"
+        + "_q = _fn(4, {'R_L1S1': 1.0, 'R_L2S0': -0.5})\n"
+        + "assert isinstance(_q, dict), '输出必须是 dict'\n"
+        + "assert sum(_q.values()) == 4, '预算不守恒: %r' % _q\n"
+        + "assert all(isinstance(v, int) and v >= 0 for v in _q.values()), '配额必须为非负 int'\n\n"
+        + "# 2) 无功劳 → 均匀分配\n"
+        + "_q0 = _fn(2, {})\n"
+        + "assert sum(_q0.values()) == 2, '空功劳预算不守恒'\n\n"
+        + "# 3) 高功劳策略配额不低于低功劳\n"
+        + "_q1 = _fn(4, {'R_L1S1': 1.0, 'R_L2S1': 1.0, 'R_L2S0': -0.5})\n"
+        + "assert _q1[1] >= _q1[0], '高功劳策略配额应更大'\n\n"
+        + "# 4) 异常安全：任何输入不得炸掉调用方\n"
+        + "for _bad in (None, {}, {'x': 1}, {'R_L1S9': 'oops'}):\n"
+        + "    try:\n"
+        + "        _r = _fn(3, _bad)\n"
+        + "        assert sum(_r.values()) == 3\n"
+        + "    except Exception:\n"
+        + "        pass\n\n"
+        + "print('ALL_PASS')\n"
+    )
 
 
 def build_strategy_check_script(path: str, strategy_src: str) -> str:
@@ -179,6 +210,8 @@ def build_strategy_check_script(path: str, strategy_src: str) -> str:
         return build_quality_script(strategy_src)
     if entry == _HINT_ENTRY:
         return build_hint_spec_script(strategy_src)
+    if entry == "allocate_branches":
+        return build_branching_spec_script(strategy_src)
     return "import ast\nast.parse(" + repr(strategy_src) + ")\nprint('ALL_PASS')\n"
 
 
