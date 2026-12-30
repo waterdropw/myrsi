@@ -16,7 +16,7 @@ from typing import Any
 
 from rsi.core.budget import IterationBudget
 from rsi.core.genome import Fitness, Genome
-from rsi.verify.harness_runner import HarnessRunner
+from rsi.verify.harness_runner import HarnessRunner, TaskResult
 from rsi.verify.sandbox import run_script
 from rsi.verify.tasks import Task
 
@@ -173,6 +173,8 @@ class VerificationGate:
         all_results = smoke_results + rest_results
         l2_score = sum(r.passed for r in all_results) / len(all_results) if all_results else 0.0
         report.l2_regression = l2_score
+        # M22: 验证门背书的解法直接入主飞轮（跨数据集轨迹积累的入口）
+        self._collect_trajectories(genome, tasks, all_results)
         if parent_fitness is not None and parent_fitness.l2_regression > 0:
             floor = parent_fitness.l2_regression * (1 - self.REGRESSION_EPSILON)
             if l2_score < floor:
@@ -250,6 +252,44 @@ class VerificationGate:
         chars = sum(len(c) for c in genome.files.values())
         growth = chars / baseline_chars - 1.0
         return min(0.15, max(0.0, growth) * 0.1)
+
+    def _collect_trajectories(
+        self, genome: Genome, tasks: list[Task], results: list[TaskResult]
+    ) -> int:
+        """M22: 把验证通过的解法写入主飞轮（frozen tests 背书 → verified=True）。
+
+        结果对象携带 solution（仅通过题才有文本）；静默容错——轨迹收集
+        不影响评估主流程。返回入库条数。
+        """
+        try:
+            from rsi.decompose.data_flywheel import TrajectoryCollector
+
+            collector = TrajectoryCollector()
+            task_by_id = {t.id: t for t in tasks}
+            written = 0
+            for r in results:
+                if not (r.passed and r.solution):
+                    continue
+                t = task_by_id.get(r.task_id)
+                if t is None:
+                    continue
+                collector.add_sample(
+                    {
+                        "task_id": r.task_id,
+                        "root_task_id": r.task_id,
+                        "level": 0,
+                        "prompt": t.prompt,
+                        "test": t.test,
+                        "solution": r.solution,
+                        "verified": True,
+                        "genome_id": genome.id,
+                        "source_dataset": r.task_id.split("/")[0],
+                    }
+                )
+                written += 1
+            return written
+        except Exception:  # noqa: BLE001  轨迹收集失败不影响评估
+            return 0
 
     def _run_and_charge(
         self,

@@ -190,10 +190,13 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     tasks = _load_eval_tasks(args)
     print(f"评估 genome={genome.id} gen={genome.generation} tasks={len(tasks)}（真实 LLM 调用）")
 
+    max_tokens = getattr(args, "max_tokens", None) or 400000
     fitness = gate.evaluate(
         genome,
         tasks=tasks,
-        budget=IterationBudget(max_iters=len(tasks) + 4, timeout_seconds=600),
+        budget=IterationBudget(
+            max_iters=len(tasks) + 4, max_tokens=max_tokens, timeout_seconds=600
+        ),
         concurrency=args.concurrency,
     )
     print(
@@ -629,6 +632,7 @@ def main(argv: list[str] | None = None) -> int:
     eval_p.add_argument("--dataset", choices=["mbpp", "lcb", "swebench", "humaneval"], help="M22 数据接入: 评测集选择")
     eval_p.add_argument("--dataset-path", default=None, help="本地数据集文件（JSONL/JSON）")
     eval_p.add_argument("--dataset-offset", type=int, default=0, help="数据集起始偏移")
+    eval_p.add_argument("--max-tokens", type=int, default=400000, help="token 预算")
     eval_p.add_argument("--concurrency", type=int, default=1, help="并行评估线程数")
     eval_p.add_argument("--full", action="store_true", help="运行全部任务")
     evo_p = sub.add_parser("evolve", help="种群演化（真实 LLM，消耗预算）")

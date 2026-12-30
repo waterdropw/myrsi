@@ -26,6 +26,7 @@ class TaskResult:
     exit_code: int
     stderr_excerpt: str
     tokens: int
+    solution: str = ""  # M22: 解法文本（供飞轮轨迹入库）
 
 
 class RunnerProvider(Protocol):
@@ -69,6 +70,7 @@ class HarnessRunner:
             exit_code=result.exit_code,
             stderr_excerpt=result.stderr.strip().splitlines()[-1][:200] if result.stderr.strip() else "",
             tokens=tokens,
+            solution=solution if result.exit_code == 0 and "ALL_PASS" in result.stdout else "",
         )
 
     def _solve_safe(self, genome: Genome, task: Task, tier: str | None = None) -> tuple[str, int]:
