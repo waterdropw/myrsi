@@ -206,9 +206,15 @@ class LLMProvider:
                                 file=sys.stderr,
                                 flush=True,
                             )
-                    except httpx.TimeoutException:
+                    except httpx.TimeoutException as exc:
                         # M18：网关挂起（思考模型/网关排队对长 prompt 挂连接）——
                         # 挂起非瞬态，不重试，立即 failover 换下一个模型
+                        if os.environ.get("RSI_LLM_DEBUG"):
+                            print(
+                                f"[llm] TIMEOUT {m} {time.time() - _t0:.0f}s: {str(exc)[:80]}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                         if self._scheduler:
                             self._scheduler.throttled(m)
                         break
