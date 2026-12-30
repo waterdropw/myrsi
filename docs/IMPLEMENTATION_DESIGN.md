@@ -816,3 +816,34 @@ verified 862（验证门背书主料）+ observed 唯一 927（真实使用弱�
 教训沉淀：① rsync include 顺序（`--include='*/'` 必须在 `*.jsonl` 前）；
 ② `glob("*/*.jsonl")` 单层陷阱 → 用 rglob；③ axioms 变更后必须重新 seed。
 
+### M21.1 经验蒸馏闭环贯通（2026-12-30）——外层 RSI 闭环完整运转
+
+**机制**：observed 轨迹（CC 真实使用）→ 按项目聚类 → LLM 提炼（成功模式 +
+反模式，×2 指数退避重试）→ 字段宽容解析（experiences/title/detail 变体）→
+去重（CJK 字符级 jaccard 0.55）→ SKILLS 增量 → seed → deploy 回 CC。
+
+**攻坚修复链（9 层，全部沉淀为 provider 永久增强）**：
+失效模型移除 / 400 模型级 failover / thinking 自动降级 / 400 响应体诊断 /
+timeout 300s（60s 掐断 thinking 根因）/ 429 ×2 指数退避（同模型不换）/
+keepalive 30s 防连接池污染 / **离线蒸馏模式**（独立 httpx 连接绕开池污染，
+6/6 项目 100% 成功）/ model_queue 按 genesis 实测校准。
+
+**蒸馏产出（6 真实项目，28 成功模式 + 25 反模式）**：
+- ws33/subagents（222 样本）: 逐条裁决+定位证据 / fail-loud / TDD 顺序 /
+  原子写入等——SDD 工作流经验
+- velex: merge-base 算 PR delta / 勘拓扑再动手 / 按功能拆分支 / 旧基座重建
+- neurapi/XuanJi/genesis: 各自项目的专属踩坑与解法
+- 全部入库 `axioms/SKILLS/distilled_observed_20261230.md`，
+  seed genome=6c50b5edfb6a，deploy 部署至 `.claude/skills/`
+
+**闭环全图（已实测贯通）**：
+
+```text
+genome vN → deploy → CC 真实使用 → transcript → observed 轨迹
+→ distill（离线蒸馏）→ SKILLS 增强 → seed → 演化循环检验 → deploy
+→ CC vN+1 → ...（外层循环与内层 evolve 循环并行）
+```
+
+**provider 健壮性增强**（惠及全框架）：RSI_LLM_DEBUG 插桩 / 400 响应体
+诊断 / keepalive 30s / 模型级 failover / thinking 降级 / ×2 退避。
+
