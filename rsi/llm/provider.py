@@ -220,12 +220,13 @@ class LLMProvider:
                             self._scheduler.throttled(m)
                         break
                     if resp.status_code == 429:
-                        # 本模型限流：记入窗口强制 failover；短退避后本模型内再试
+                        # 本模型限流：冷却对齐 TPM/RPM 窗口（分钟级）——
+                        # 旧的 max 20s 冷却太短，重试本身把窗口持续打满 → 连坐 429
                         if self._scheduler:
                             self._scheduler.throttled(m)
                         wait = float(resp.headers.get("retry-after", 0) or 0)
-                        time.sleep(min(20.0, max(wait, 3.0 * (2**attempt))))
-                        continue
+                        time.sleep(max(65.0, wait))
+                        break  # 冷却后重排队列（长冷却在本模型内重试无意义）
                     if resp.status_code in self.RETRYABLE_STATUS and attempt < self.RETRIES_PER_MODEL - 1:
                         time.sleep(min(20.0, 3.0 * (2**attempt)))
                         continue

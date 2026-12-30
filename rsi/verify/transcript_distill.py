@@ -86,9 +86,10 @@ def distill_project(
         + "\n\n".join(pairs)
         + "\n\n请提炼：1) 可复用的成功经验（具体到怎么做）；2) 应避免的反模式。"
         "宁缺毋滥——只提炼轨迹中有明确证据支撑的经验。"
+        "输出务必精简：经验条目总计不超过 300 字，无需长篇分析。"
     )
     out = provider.complete_json(
-        "mutator", prompt, system=_DISTILL_SYSTEM, json_schema=_DISTILL_SCHEMA, cache=False
+        "small_fast", prompt, system=_DISTILL_SYSTEM, json_schema=_DISTILL_SCHEMA, cache=False
     )
     return DistillResult(
         project=project,
