@@ -18,3 +18,5 @@ runs/
 # 演化公理库（自管理 git 仓库，运行时数据不入版本库）
 axioms/.git/
 axioms/.rsi-store/
+data/cc_ws*/
+data/*.jsonl
