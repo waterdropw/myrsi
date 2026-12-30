@@ -206,10 +206,13 @@ class LLMProvider:
                             f"{resp.text[:200]}",
                             file=sys.stderr,
                         )
-                        # M21.1: thinking 模型不兼容强制 tool_choice →
-                        # 移除该参数同模型重试（complete_json 的文本 JSON 解析兜底）
-                        if "tool_choice" in resp.text and "tool_choice" in payload:
-                            payload.pop("tool_choice")
+                        # M21.1: thinking 模型不兼容 tools 强约束（tool_choice/整个
+                        # tools 都拒绝）→ 降级纯文本模式（complete_json 的
+                        # _loads_json_strict 解析兜底），同模型重试
+                        body = resp.text
+                        if "tool_choice" in body or "thinking" in body:
+                            payload.pop("tools", None)
+                            payload.pop("tool_choice", None)
                             continue
                         # M21.1: "不支持的模型类型" 等 4xx 是模型级问题——
                         # 摘除该模型并 failover 到队列次位（不在本模型重试）
