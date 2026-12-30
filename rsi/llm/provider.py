@@ -294,13 +294,17 @@ class LLMProvider:
         prompt: str,
         system: str | None = None,
         cache: bool = True,
+        model: str | None = None,
         **overrides: Any,
     ) -> Any:
         """带 JSON 约束的补全：变异器产出统一走此接口。
 
+        model: 显式指定模型（M21.1 多模型并行蒸馏——绕开单模型 RPM）。
         优先使用 Anthropic tools 的 input_schema 强约束；模型输出经
         strict JSON 解析，失败时抛出 ValueError（由上层重试）。
         """
+        if model:
+            overrides["model"] = model
         schema = overrides.pop("json_schema", None)
         if schema:
             tool = {

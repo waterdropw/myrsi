@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -172,8 +171,13 @@ def distill_transcripts(
     existing_skills: dict[str, str] | None = None,
     min_group: int = 5,
     max_groups: int = 8,
+    concurrent: bool = True,
 ) -> list[DistillResult]:
-    """完整蒸馏管线：加载 → 聚类 → 过滤小样本 → LLM 提炼 → 去重。"""
+    """完整蒸馏管线：加载 → 聚类 → 过滤小样本 → 多模型并行提炼 → 去重。
+
+    M21.1: concurrent=True 时各项目分配队列中不同模型并行调用——
+    单模型 RPM 限流不再成为瓶颈（每模型仅 1 请求）。
+    """
     samples = load_observed_samples(samples_dir)
     groups = cluster_by_project(samples)
     big = sorted(
@@ -182,25 +186,32 @@ def distill_transcripts(
     )[:max_groups]
     existing = existing_skills or {}
     results = []
-    failed: list[str] = []
-    for i, (proj, ss) in enumerate(big):
-        # M21.1: 项目间 RPM 窗口间隔——连续调用会打满限流导致连坐 429
-        if i > 0:
-            time.sleep(65)
-        # per-project 容错：真实内容不可控（网关审核/超时）——单项目失败跳过不阻塞
-        print(f"[distill] {proj}: {len(ss)} 样本 → 提炼中...", flush=True)
+    queue = list(getattr(provider.config, "model_queue", []) or [])
+
+    def _run(proj: str, ss: list[dict[str, Any]], model: str | None) -> DistillResult | None:
+        print(f"[distill] {proj}: {len(ss)} 样本 → 模型 {model or 'role默认'} 并行提炼中...", flush=True)
         try:
-            r = distill_project(provider, proj, ss)
+            return distill_project(provider, proj, ss, model=model)
         except Exception as exc:  # noqa: BLE001
-            failed.append(f"{proj}: {str(exc)[:120]}")
-            print(f"[distill] {proj}: 失败跳过 ({str(exc)[:80]})", flush=True)
-            continue
-        if r and (r.success_patterns or r.antipatterns):
-            results.append(r)
-            print(
-                f"[distill] {proj}: 完成 → 成功模式 {len(r.success_patterns)} + 反模式 {len(r.antipatterns)}",
-                flush=True,
-            )
-    if failed:
-        print(f"[distill] 跳过失败项目 {len(failed)} 个: {failed}")
+            print(f"[distill] {proj}: 失败跳过 ({str(exc)[:100]})", flush=True)
+            return None
+
+    if concurrent and len(big) > 1:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        workers = min(len(big), max(1, len(queue) or 6))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {
+                ex.submit(_run, proj, ss, queue[i % len(queue)] if queue else None): proj
+                for i, (proj, ss) in enumerate(big)
+            }
+            for fut in as_completed(futs):
+                r = fut.result()
+                if r and (r.success_patterns or r.antipatterns):
+                    results.append(r)
+    else:
+        for proj, ss in big:
+            r = _run(proj, ss, None)
+            if r and (r.success_patterns or r.antipatterns):
+                results.append(r)
     return dedup_candidates(results, existing)
