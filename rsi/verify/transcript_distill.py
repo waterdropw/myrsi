@@ -68,6 +68,7 @@ def distill_project(
     samples: list[dict[str, Any]],
     max_pairs: int = 8,
     pair_chars: int = 250,
+    model: str | None = None,
 ) -> DistillResult | None:
     """对单项目样本做 LLM 经验提炼（样本不足返回 None）。"""
     if len(samples) < 1:
@@ -88,7 +89,7 @@ def distill_project(
         "输出务必精简：经验条目总计不超过 300 字，无需长篇分析。"
     )
     out = provider.complete_json(
-        "small_fast", prompt, system=_DISTILL_SYSTEM, json_schema=_DISTILL_SCHEMA, cache=False
+        "mutator", prompt, system=_DISTILL_SYSTEM, json_schema=_DISTILL_SCHEMA, cache=False, model=model
     )
     return DistillResult(
         project=project,
