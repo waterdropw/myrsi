@@ -186,7 +186,10 @@ def distill_transcripts(
     )[:max_groups]
     existing = existing_skills or {}
     results = []
-    queue = list(getattr(provider.config, "model_queue", []) or [])
+    queue = []
+    cfg = getattr(provider, "config", None)
+    if cfg is not None:
+        queue = list(getattr(cfg, "model_queue", []) or [])
 
     def _run(proj: str, ss: list[dict[str, Any]], model: str | None) -> DistillResult | None:
         print(f"[distill] {proj}: {len(ss)} 样本 → 模型 {model or 'role默认'} 并行提炼中...", flush=True)
