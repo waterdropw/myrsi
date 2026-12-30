@@ -180,8 +180,16 @@ def distill_transcripts(
     )[:max_groups]
     existing = existing_skills or {}
     results = []
+    failed: list[str] = []
     for proj, ss in big:
-        r = distill_project(provider, proj, ss)
+        # per-project 容错：真实内容不可控（网关审核/超时）——单项目失败跳过不阻塞
+        try:
+            r = distill_project(provider, proj, ss)
+        except Exception as exc:  # noqa: BLE001
+            failed.append(f"{proj}: {str(exc)[:120]}")
+            continue
         if r and (r.success_patterns or r.antipatterns):
             results.append(r)
+    if failed:
+        print(f"[distill] 跳过失败项目 {len(failed)} 个: {failed}")
     return dedup_candidates(results, existing)

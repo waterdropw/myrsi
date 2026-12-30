@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -196,6 +197,20 @@ class LLMProvider:
                             self._scheduler.throttled(m)
                         break
                     last_resp = resp
+                    if resp.status_code >= 400 and resp.status_code not in self.RETRYABLE_STATUS:
+                        # 诊断输出：网关 4xx 的响应体（拒绝原因）与请求规模
+                        print(
+                            f"[llm] {resp.status_code} for {m} "
+                            f"(msg_chars={sum(len(str(m_)) for m_ in messages)}, "
+                            f"tools={len(payload.get('tools', []))}): "
+                            f"{resp.text[:200]}",
+                            file=sys.stderr,
+                        )
+                        # M21.1: "不支持的模型类型" 等 4xx 是模型级问题——
+                        # 摘除该模型并 failover 到队列次位（不在本模型重试）
+                        if self._scheduler:
+                            self._scheduler.throttled(m)
+                        break
                     if resp.status_code == 429:
                         # 本模型限流：记入窗口强制 failover；短退避后本模型内再试
                         if self._scheduler:

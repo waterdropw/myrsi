@@ -28,7 +28,6 @@ provider:
     - deepseek-v4-pro
     - glm-5.2
     - glm-5.1
-    - qwen3.8-max
     - kimi-k3.1-pro
   model_rpm:                    # 每模型独立 RPM（网关配额不同则各自放宽）
     deepseek-v4.1-flash: 20
