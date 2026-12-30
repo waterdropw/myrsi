@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -222,17 +223,28 @@ def distill_transcripts(
     if concurrent and len(big) > 1:
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        # 并发至少等于模型数量（每模型 1 请求，绕开单模型 RPM）
-        workers = min(len(big), max(len(queue) or 6, 6))
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = {
-                ex.submit(_run, proj, ss, queue[i % len(queue)] if queue else None): proj
-                for i, (proj, ss) in enumerate(big)
-            }
-            for fut in as_completed(futs):
-                r = fut.result()
-                if r and (r.success_patterns or r.antipatterns):
-                    results.append(r)
+        # M21.1 实测: 网关限并发 ~3（6 并发全败 unreachable）——分批 3 并发 +
+        # 批间间隔；失败项目冷却 60s 后重试一轮
+        pending = [(proj, ss, queue[i % len(queue)] if queue else None) for i, (proj, ss) in enumerate(big)]
+        done: list[DistillResult] = []
+        for round_no in range(2):
+            batch_size = 3
+            for b in range(0, len(pending), batch_size):
+                chunk = pending[b : b + batch_size]
+                with ThreadPoolExecutor(max_workers=batch_size) as ex:
+                    futs = {ex.submit(_run, *item): item[0] for item in chunk}
+                    for fut in as_completed(futs):
+                        r = fut.result()
+                        if r and (r.success_patterns or r.antipatterns):
+                            done.append(r)
+                if b + batch_size < len(pending):
+                    time.sleep(30)
+            if done or round_no == 1:
+                break
+            # 全部失败：冷却后重试一轮
+            print("[distill] 首轮全部失败，60s 后重试一轮", flush=True)
+            time.sleep(60)
+        results = done
     else:
         for proj, ss in big:
             r = _run(proj, ss, None)
