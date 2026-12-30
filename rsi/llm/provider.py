@@ -150,6 +150,9 @@ class LLMProvider:
                 **config.extra_headers,
             },
             timeout=timeout,
+            # M21.1: keepalive 30s 过期——限流时段网关半关闭的陈旧连接
+            # 会残留池中，后续请求复用坏连接挂满 timeout（连坐 unreachable）
+            transport=httpx.HTTPTransport(retries=1, keepalive_expiry=30.0),
         )
 
     @property
