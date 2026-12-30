@@ -129,6 +129,46 @@ def cmd_import_transcript(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_distill_transcripts(args: argparse.Namespace) -> int:
+    """M21.1：observed 轨迹经验蒸馏 → SKILLS/CLAUDE.md 增量候选。"""
+    from rsi.verify.transcript_distill import build_skill_markdown, distill_transcripts
+
+    cfg = load_config()
+    provider = LLMProvider(cfg)
+    # 现有 SKILLS 作为去重基准（axioms 目录）
+    existing = {
+        p.name: p.read_text(encoding="utf-8")
+        for p in Path("axioms/SKILLS").glob("*.md")
+        if p.exists()
+    }
+    results = distill_transcripts(
+        provider, args.samples_dir,
+        existing_skills=existing,
+        min_group=args.min_group, max_groups=args.max_groups,
+    )
+    if not results:
+        print("无可蒸馏经验（样本不足或全部与现有 SKILLS 重复）")
+        return 0
+    out_dir = Path("runs/distill")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"candidates_{time.strftime('%Y%m%d')}.md"
+    body = "\n\n---\n\n".join(build_skill_markdown(r) for r in results)
+    out.write_text(body, encoding="utf-8")
+    print("== M21.1 经验蒸馏 ==")
+    print(f"  项目数: {len(results)}  候选写入: {out}")
+    for r in results:
+        print(f"  {r.project}: 样本 {r.sample_count} → 成功模式 {len(r.success_patterns)} + 反模式 {len(r.antipatterns)}")
+    if args.apply:
+        skills_dir = Path("axioms/SKILLS")
+        for r in results:
+            target = skills_dir / f"distilled_{r.project.replace('/', '_')}.md"
+            target.write_text(build_skill_markdown(r), encoding="utf-8")
+            print(f"  已写入 {target}（重新 seed 后生效）")
+    else:
+        print("提示: --apply 写入 axioms/SKILLS（写入后需 rsi seed 重新入库）")
+    return 0
+
+
 def cmd_eval_hard(args: argparse.Namespace) -> int:
     """M16：筛选 hard subset——逐题 N 次求解，通过率 < 100% 的题入选（有区分度）。"""
     cfg = load_config()
@@ -624,6 +664,12 @@ def main(argv: list[str] | None = None) -> int:
     imp_p.add_argument("--source", default="claude_code", help="来源运行时标记")
     imp_p.add_argument("--out", default=None, help="观测分桶输出路径（默认 observed_<日期>.jsonl）")
     imp_p.set_defaults(func=cmd_import_transcript)
+    dist_p = sub.add_parser("distill-transcripts", help="M21.1: observed 轨迹经验蒸馏 → SKILLS/CLAUDE.md 候选")
+    dist_p.add_argument("--samples-dir", default="runs/trajectories", help="observed 分桶目录")
+    dist_p.add_argument("--min-group", type=int, default=5, help="单项目最少样本数")
+    dist_p.add_argument("--max-groups", type=int, default=8, help="最多蒸馏项目数")
+    dist_p.add_argument("--apply", action="store_true", help="写入 axioms/SKILLS/distilled_*.md（需重新 seed）")
+    dist_p.set_defaults(func=cmd_distill_transcripts)
     sub.add_parser("seed", help="将 axioms/ 目录入库为初始公理")
     eval_p = sub.add_parser("evaluate", help="四层验证门评估（真实 LLM）")
     eval_p.add_argument("--genome", help="Genome id（默认取最新）")
@@ -708,6 +754,7 @@ def main(argv: list[str] | None = None) -> int:
         "eval-hard": cmd_eval_hard,
         "deploy-claude-code": cmd_deploy_claude_code,
         "import-transcript": cmd_import_transcript,
+        "distill-transcripts": cmd_distill_transcripts,
     }
     return handlers[args.command](args)
 
