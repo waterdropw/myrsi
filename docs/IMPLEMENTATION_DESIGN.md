@@ -797,14 +797,14 @@ MBPP+ 80 题全量（evaluate 十分片）:    80 条轨迹 ✅
 
 **距 M22 启动条件（2000 条）完成 43%**——继续积累或引入 M21 回流加速。
 
-### M21 扩展回流：ws33/ws34 远程机器 CC 历史（2026-12-30）——总量 1789 条
+### M21 扩展回流：两台远程开发机 CC 历史（2026-12-30）——总量 1789 条
 
-rsync 拉取 ws33（205 文件/96M）+ ws34（93 文件/61M）的 `~/.claude/projects/`；
+rsync 拉取两台远程开发机（205 文件/96M + 93 文件/61M）的 `~/.claude/projects/`；
 rglob 深度扫描导入（修正 glob 单层限制），observed 唯一样本 927 条
 （总行 1304，重复 377 来自两轮导入重叠——无去重机制，容忍）。
 
-来源覆盖 15+ 真实项目：ws33（velex/T-NCLS/myvla/aios/dify/curobo）、
-ws34（XuanJi/genesis/myvla/mnn-llm/ants-sim/ActionUNet）、本机（neurapi 164 条
+来源覆盖 15+ 真实项目（远程机 A: velex/T-NCLS/myvla/aios/dify/curobo、
+远程机 B: XuanJi/genesis/myvla/mnn-llm/ants-sim/ActionUNet、本机（neurapi 164 条
 最大单源）等。每条样本带 `machine` + `project` 来源标注。
 
 **轨迹库最新全景**：
@@ -829,7 +829,7 @@ keepalive 30s 防连接池污染 / **离线蒸馏模式**（独立 httpx 连接�
 6/6 项目 100% 成功）/ model_queue 按 genesis 实测校准。
 
 **蒸馏产出（6 真实项目，28 成功模式 + 25 反模式）**：
-- ws33/subagents（222 样本）: 逐条裁决+定位证据 / fail-loud / TDD 顺序 /
+- 远程机 subagents 池（222 样本）: 逐条裁决+定位证据 / fail-loud / TDD 顺序 /
   原子写入等——SDD 工作流经验
 - velex: merge-base 算 PR delta / 勘拓扑再动手 / 按功能拆分支 / 旧基座重建
 - neurapi/XuanJi/genesis: 各自项目的专属踩坑与解法
