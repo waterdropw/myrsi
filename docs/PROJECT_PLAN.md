@@ -411,12 +411,21 @@ branching.py 新增 `STRATEGY_POOL`（可演化条目：id/description）——�
 编译 = 用飞轮轨迹把知识内化进参数（LoRA adapter）——部署时才编译，
 编译产物跟随源码版本（源码每演化一版 → 重编译新 adapter）。
 
-### 11.2 模型结构选择
+### 11.2 模型结构选择（2026-12-30 校准：网络调研后定稿）
 
-- **QLoRA**（4bit 量化底座 + 低秩适配 rank 8~64）：轨迹量（百~千级）下足够，
-  单张 24~48GB 显卡可跑；产物几十~几百 MB，可版本化/插拔/合并；
-- **底座约束**：必须开放权重（如 Qwen2.5-Coder-32B / DeepSeek-Coder 开源版）——
-  网关闭源模型不可编译，编译产物是独立部署线（本地 vLLM/Ollama）；
+- **编译底座首推: Qwen3-Coder-30B-A3B-Instruct**（2025-07，MoE 30B 总参/3.3B 激活）
+  - QLoRA 4bit ≈ 18GB → 单张 RTX 4090 可跑（unsloth 官方支持 MoE QLoRA）；
+  - Agentic Coding 专精——与框架任务形态（生成→验证→修复循环）同源，
+    格式合规率预期最好（JSON schema / check() / ALL_PASS 约定内化）；
+  - 激活 3.3B → 推理吞吐接近 3B dense 模型（4090 vLLM ~60+ tok/s）；
+  - 备选: Qwen3-14B（dense，最稳），Qwen2.5-Coder 已过时不用。
+- **DeepSeek-V4 调研结论**（网络确认）: V4 系为 552B MoE/8B 激活（V4.1-flash），
+  HF 有 V4-Pro 权重但 552B → 4bit ~276GB，**完全无法在 4090 编译**——
+  V4 系保持 API 档位。且 main 档（v4.1-flash）真实能力强于预估，
+  → 编译版替代定位修正：**light 档 + 专属格式内化 + 吞吐自主可控**，
+    不追求通用能力追平 552B MoE；main/heavy 长期保持 API（能力天花板外挂）。
+- 双机分工: ws33（4090）训练 / ws34（4090）vLLM 推理编译产物，
+  adapter 内网 scp，编译产物注册 compiled tier 进 M19.3+ 档位池。
 - 不做全参微调：数据量不足且有灾难性遗忘风险（需混通用数据回放 ~9:1）。
 
 ### 11.3 预期（诚实分档）
