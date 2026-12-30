@@ -797,3 +797,22 @@ MBPP+ 80 题全量（evaluate 十分片）:    80 条轨迹 ✅
 
 **距 M22 启动条件（2000 条）完成 43%**——继续积累或引入 M21 回流加速。
 
+### M21 扩展回流：ws33/ws34 远程机器 CC 历史（2026-12-30）——总量 1789 条
+
+rsync 拉取 ws33（205 文件/96M）+ ws34（93 文件/61M）的 `~/.claude/projects/`；
+rglob 深度扫描导入（修正 glob 单层限制），observed 唯一样本 927 条
+（总行 1304，重复 377 来自两轮导入重叠——无去重机制，容忍）。
+
+来源覆盖 15+ 真实项目：ws33（velex/T-NCLS/myvla/aios/dify/curobo）、
+ws34（XuanJi/genesis/myvla/mnn-llm/ants-sim/ActionUNet）、本机（neurapi 164 条
+最大单源）等。每条样本带 `machine` + `project` 来源标注。
+
+**轨迹库最新全景**：
+```text
+verified 862（验证门背书主料）+ observed 唯一 927（真实使用弱标签）
+= 1789 条，距 M22 阈值（2000）仅差 211 条（89%）
+```
+
+教训沉淀：① rsync include 顺序（`--include='*/'` 必须在 `*.jsonl` 前）；
+② `glob("*/*.jsonl")` 单层陷阱 → 用 rglob；③ axioms 变更后必须重新 seed。
+
