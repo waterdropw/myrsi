@@ -210,8 +210,9 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     )
     gate_report = genome.meta.get("gate_report", {})
     for detail in gate_report.get("task_details", []):
-        status = "PASS" if detail["passed"] else "FAIL"
-        print(f"  [{status}] {detail['id']}" + (f"  {detail['stderr']}" if detail.get("stderr") else ""))
+        tid = detail.get("id") or detail.get("task_id", "?")
+        status = "PASS" if detail.get("passed") else "FAIL"
+        print(f"  [{status}] {tid}" + (f"  {detail.get('stderr', '')}" if detail.get("stderr") else ""))
     if gate_report.get("l0_violations") or gate_report.get("l3_violations"):
         print("违规:", json.dumps(gate_report, ensure_ascii=False)[:500])
     return 0

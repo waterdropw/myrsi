@@ -28,7 +28,7 @@ def load_mbpp_tasks(
     records = _load_records(source_path)
     tasks: list[Task] = []
     for rec in records[offset:]:
-        text = str(rec.get("text", "")).strip()
+        text = str(rec.get("text") or rec.get("prompt") or rec.get("question", "")).strip()
         tests = rec.get("test_list") or rec.get("test") or []
         if isinstance(tests, str):
             tests = [tests]
