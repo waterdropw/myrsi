@@ -225,7 +225,9 @@ class LLMProvider:
                         if self._scheduler:
                             self._scheduler.throttled(m)
                         wait = float(resp.headers.get("retry-after", 0) or 0)
-                        time.sleep(max(65.0, wait))
+                        # 封顶 120s：retry-after 可能返回小时级大值（拖死进程），
+                        # TPM 窗口分钟级——120s 冷却足够
+                        time.sleep(min(120.0, max(65.0, wait)))
                         break  # 冷却后重排队列（长冷却在本模型内重试无意义）
                     if resp.status_code in self.RETRYABLE_STATUS and attempt < self.RETRIES_PER_MODEL - 1:
                         time.sleep(min(20.0, 3.0 * (2**attempt)))
