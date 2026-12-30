@@ -222,8 +222,8 @@ def distill_transcripts(
     if concurrent and len(big) > 1:
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        # 网关对并发敏感（6 并发全部挂起）——降为 2 并发
-        workers = min(len(big), 2)
+        # 并发至少等于模型数量（每模型 1 请求，绕开单模型 RPM）
+        workers = min(len(big), max(len(queue) or 6, 6))
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futs = {
                 ex.submit(_run, proj, ss, queue[i % len(queue)] if queue else None): proj
