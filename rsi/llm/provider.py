@@ -242,15 +242,12 @@ class LLMProvider:
                             self._scheduler.throttled(m)
                         break
                     if resp.status_code == 429:
-                        # 本模型限流：冷却对齐 TPM/RPM 窗口（分钟级）——
-                        # 旧的 max 20s 冷却太短，重试本身把窗口持续打满 → 连坐 429
-                        if self._scheduler:
-                            self._scheduler.throttled(m)
+                        # M21.1（用户校准）: 429 不换模型——同一模型按 ×2 指数
+                        # 间隔重试（3s→6s→12s→...封顶 120s），attempt 递增自然翻倍
                         wait = float(resp.headers.get("retry-after", 0) or 0)
-                        # 封顶 120s：retry-after 可能返回小时级大值（拖死进程），
-                        # TPM 窗口分钟级——120s 冷却足够
-                        time.sleep(min(120.0, max(65.0, wait)))
-                        break  # 冷却后重排队列（长冷却在本模型内重试无意义）
+                        backoff = min(120.0, max(wait, 3.0 * (2 ** attempt)))
+                        time.sleep(backoff)
+                        continue
                     if resp.status_code in self.RETRYABLE_STATUS and attempt < self.RETRIES_PER_MODEL - 1:
                         time.sleep(min(20.0, 3.0 * (2**attempt)))
                         continue
