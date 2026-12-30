@@ -768,3 +768,32 @@ execute --depth 3 --branching 2 --credit-driven --fact-sharing --tier-routing
 **结论**：M19/M20 全机制组合在 hard 题上整树收敛——机制栈（功劳拓扑 +
 事实共享 + 档位路由 + 断点续跑）实战验证通过，轨迹开始积累（M22 编译原料）。
 
+### 多数据集批量轨迹积累（2026-12-29/30）——862 条 verified 轨迹入库
+
+**数据接入（M22 前置）**：MBPP+/LiveCodeBench/SWE-bench Lite 三适配器落地——
+- MBPP+：assert 协议直接兼容（entry_point 提取 + ALL_PASS 尾）；
+- LCB：stdin/stdout IO 驱动脚本生成（函数模式 literal 参数解析）；
+- SWE-bench Lite：加载器骨架（PENDING 占位防假阳性，M23 repo 沙盒执行器预留）；
+- CLI `--dataset mbpp|lcb|swebench|humaneval`（evaluate/evo/execute 三子命令）。
+
+**批量结果**：
+```text
+HumanEval hard 12 题（execute 全机制）: 11 题根节点收敛 ✅
+MBPP+ 80 题全量（evaluate 十分片）:    80 条轨迹 ✅
+轨迹总量 862 条，verified 100%（验证门背书）
+分布: LADDER 变体 765 + MBPP 80 + HumanEval 根 17
+```
+
+**过程中修复**（冒烟优先策略抓出 3 个 bug）：
+1. evaluate 缺 `--max-tokens` → 批量分片全部 unrecognized-arguments 失败；
+2. evaluate 的 gate 链路不写飞轮 → `_collect_trajectories`（验证背书解法
+   自动入主飞轮，source_dataset 标注数据来源）；
+3. CLI task_details 打印 KeyError（两种条目形状混用）→ 防御性 `.get()`；
+4. MBPP+ 字段名 `prompt`（非 text）适配；genome 内旧版 branching.py 未重
+   seed 导致 L2.5 规格门 FAIL（重 seed 解决——流程教训：axioms 变更后必须 seed）。
+
+**LCB/SWE-bench 数据集下载超时**——本轮跳过（不阻塞主线），数据集文件手动
+准备后 `--dataset-path` 即插即用。
+
+**距 M22 启动条件（2000 条）完成 43%**——继续积累或引入 M21 回流加速。
+
