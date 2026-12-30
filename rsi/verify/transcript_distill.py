@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -66,8 +67,8 @@ def distill_project(
     provider: Any,
     project: str,
     samples: list[dict[str, Any]],
-    max_pairs: int = 12,
-    pair_chars: int = 400,
+    max_pairs: int = 8,
+    pair_chars: int = 250,
 ) -> DistillResult | None:
     """对单项目样本做 LLM 经验提炼（样本不足返回 None）。"""
     if len(samples) < 1:
@@ -181,7 +182,10 @@ def distill_transcripts(
     existing = existing_skills or {}
     results = []
     failed: list[str] = []
-    for proj, ss in big:
+    for i, (proj, ss) in enumerate(big):
+        # M21.1: 项目间 RPM 窗口间隔——连续调用会打满限流导致连坐 429
+        if i > 0:
+            time.sleep(65)
         # per-project 容错：真实内容不可控（网关审核/超时）——单项目失败跳过不阻塞
         print(f"[distill] {proj}: {len(ss)} 样本 → 提炼中...", flush=True)
         try:

@@ -134,7 +134,9 @@ def cmd_distill_transcripts(args: argparse.Namespace) -> int:
     from rsi.verify.transcript_distill import build_skill_markdown, distill_transcripts
 
     cfg = load_config()
-    provider = LLMProvider(cfg)
+    # M21.1: thinking 模型提炼需 60-120s+（大量思考 token）——60s 默认超时
+    # 会把每次调用掐断并触发全队列 failover 循环 → unreachable
+    provider = LLMProvider(cfg, timeout=300.0)
     # 现有 SKILLS 作为去重基准（axioms 目录）
     existing = {
         p.name: p.read_text(encoding="utf-8")
