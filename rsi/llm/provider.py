@@ -192,7 +192,20 @@ class LLMProvider:
                     return hit
                 for attempt in range(self.RETRIES_PER_MODEL):
                     try:
+                        _t0 = time.time()
+                        if os.environ.get("RSI_LLM_DEBUG"):
+                            print(
+                                f"[llm] -> {m} attempt={attempt} chars={sum(len(str(x)) for x in messages)}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                         resp = self._client.post(self._config.messages_path, json=payload)
+                        if os.environ.get("RSI_LLM_DEBUG"):
+                            print(
+                                f"[llm] <- {m}: {resp.status_code} {time.time() - _t0:.1f}s",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                     except httpx.TimeoutException:
                         # M18：网关挂起（思考模型/网关排队对长 prompt 挂连接）——
                         # 挂起非瞬态，不重试，立即 failover 换下一个模型

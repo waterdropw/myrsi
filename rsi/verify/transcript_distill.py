@@ -62,6 +62,24 @@ def cluster_by_project(samples: list[dict[str, Any]]) -> dict[str, list[dict[str
     return dict(groups)
 
 
+def _normalize_distill(out: dict) -> tuple[list[dict[str, str]], list[str]]:
+    """宽容解析蒸馏输出——不同模型字段名不同（tools 约束未必生效）。"""
+    patterns = out.get("success_patterns") or out.get("experiences") or []
+    norm: list[dict[str, str]] = []
+    for p in patterns:
+        if isinstance(p, dict):
+            norm.append(
+                {
+                    "topic": str(p.get("topic") or p.get("title") or ""),
+                    "insight": str(p.get("insight") or p.get("detail") or ""),
+                }
+            )
+        else:
+            norm.append({"topic": "", "insight": str(p)})
+    antis = out.get("antipatterns") or out.get("anti_patterns") or []
+    return norm, [str(a) for a in antis]
+
+
 def distill_project(
     provider: Any,
     project: str,
@@ -88,13 +106,14 @@ def distill_project(
         "宁缺毋滥——只提炼轨迹中有明确证据支撑的经验。"
         "输出务必精简：经验条目总计不超过 300 字，无需长篇分析。"
     )
-    out = provider.complete_json(
+    raw = provider.complete_json(
         "mutator", prompt, system=_DISTILL_SYSTEM, json_schema=_DISTILL_SCHEMA, cache=False, model=model
     )
+    patterns, antipatterns = _normalize_distill(raw if isinstance(raw, dict) else {})
     return DistillResult(
         project=project,
-        success_patterns=list(out.get("success_patterns", []))[:6],
-        antipatterns=[str(a) for a in out.get("antipatterns", [])][:6],
+        success_patterns=patterns[:6],
+        antipatterns=antipatterns[:6],
         sample_count=len(samples),
     )
 
