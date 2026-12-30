@@ -183,13 +183,19 @@ def distill_transcripts(
     failed: list[str] = []
     for proj, ss in big:
         # per-project 容错：真实内容不可控（网关审核/超时）——单项目失败跳过不阻塞
+        print(f"[distill] {proj}: {len(ss)} 样本 → 提炼中...", flush=True)
         try:
             r = distill_project(provider, proj, ss)
         except Exception as exc:  # noqa: BLE001
             failed.append(f"{proj}: {str(exc)[:120]}")
+            print(f"[distill] {proj}: 失败跳过 ({str(exc)[:80]})", flush=True)
             continue
         if r and (r.success_patterns or r.antipatterns):
             results.append(r)
+            print(
+                f"[distill] {proj}: 完成 → 成功模式 {len(r.success_patterns)} + 反模式 {len(r.antipatterns)}",
+                flush=True,
+            )
     if failed:
         print(f"[distill] 跳过失败项目 {len(failed)} 个: {failed}")
     return dedup_candidates(results, existing)

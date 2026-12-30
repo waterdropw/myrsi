@@ -28,7 +28,8 @@ provider:
     - deepseek-v4-pro
     - glm-5.2
     - glm-5.1
-    - kimi-k3.1-pro
+    # kimi-k3.1-pro 已移出 queue：thinking 模型与 complete_json 的 tools 强约束
+    # 不兼容（网关 400），仅在 heavy 角色的非 tools 调用中使用
   model_rpm:                    # 每模型独立 RPM（网关配额不同则各自放宽）
     deepseek-v4.1-flash: 20
     glm-5.3: 20
