@@ -847,3 +847,9 @@ genome vN → deploy → CC 真实使用 → transcript → observed 轨迹
 **provider 健壮性增强**（惠及全框架）：RSI_LLM_DEBUG 插桩 / 400 响应体
 诊断 / keepalive 30s / 模型级 failover / thinking 降级 / ×2 退避。
 
+**演化循环检验（闭环最后环节）**：蒸馏 genome 6c50b5edfb6a 过四层门——
+total 0.851 / l0 1.00 / l1 1.00 / l2 0.75（MBPP 3/4，第 4 题为题目自身
+缺依赖）/ **l3_audit 0.84（STRATEGIES 规格门三件套全 PASS——蒸馏经验
+未破坏规格约束）**。不回退 → 采纳。M21.1 全流程闭环 100% 贯通：
+蒸馏 → 入库 → seed → 门检验 → deploy → CC 增强使用 → 下一轮回流。
+
